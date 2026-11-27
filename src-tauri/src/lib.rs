@@ -147,7 +147,17 @@ fn save_settings(app: AppHandle, st: State<Brain>, settings: Settings) -> Result
 #[tauri::command]
 fn refocus(st: State<Brain>) {
     let pid = lock(&st.window).pid;
+    platform::hypr_focusable("Brain", false);
     platform::refocus(pid);
+}
+
+/// Typing into the HUD needs keyboard focus, which the idle HUD never takes on its own.
+#[tauri::command]
+fn focus_hud(app: AppHandle) {
+    if let Some(w) = app.get_webview_window("main") {
+        let _ = w.set_focus();
+    }
+    platform::hypr_focus("Brain");
 }
 
 #[derive(Serialize)]
@@ -674,8 +684,14 @@ pub fn run() {
             refocus,
             open_settings,
             summon,
+            focus_hud,
             quit
         ])
+        .on_window_event(|w, e| {
+            if w.label() == "main" && matches!(e, tauri::WindowEvent::Focused(false)) {
+                std::thread::spawn(|| platform::hypr_focusable("Brain", false));
+            }
+        })
         .run(tauri::generate_context!())
         .expect("error while running Brain");
 }

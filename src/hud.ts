@@ -161,6 +161,7 @@ function openTyping() {
   if (mode === 'listening') return;
   mode = 'typing';
   renderPill();
+  invoke('focus_hud').catch(() => {});
   requestAnimationFrame(() => input.focus());
 }
 

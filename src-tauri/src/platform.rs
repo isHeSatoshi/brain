@@ -455,6 +455,7 @@ fn hyprland() -> bool {
 
 /// Registers runtime window rules so the HUD maps floating and borderless, and follows the active workspace.
 /// The settings window tiles like any other app so the user can move and resize it with their usual keys.
+/// The HUD maps with no_focus so it never takes keyboard focus on its own (see hypr_focusable).
 /// The HUD is not pinned: Hyprland hit-tests pinned windows by their whole box and ignores the input region,
 /// so a pinned HUD would swallow clicks meant for windows behind its transparent area.
 pub fn hypr_rule(class: &str, width: f64, height: f64, margin: f64) {
@@ -464,7 +465,7 @@ pub fn hypr_rule(class: &str, width: f64, height: f64, margin: f64) {
     let (w, h, m) = (width as i64, height as i64, margin as i64);
     let lua = format!(
         "hl.window_rule({{ name = 'brain-hud', match = {{ class = '^({class})$', title = '^(Brain)$' }}, float = true, \
-         size = {{ {w}, {h} }}, move = {{ '(monitor_w - window_w) * 0.5', 'monitor_h - window_h - {m}' }}, \
+         size = {{ {w}, {h} }}, move = {{ '(monitor_w - window_w) * 0.5', 'monitor_h - window_h - {m}' }}, no_focus = true, \
          border_size = 0, no_shadow = true, no_blur = true, decorate = false, no_anim = true }}); \
          hl.window_rule({{ name = 'brain-settings', match = {{ class = '^({class})$', title = '^(Brain settings)$' }}, float = false }}); \
          if not BRAIN_FOLLOW then function BRAIN_FOLLOW() hl.dispatch(hl.dsp.window.move({{ window = 'title:^(Brain)$', \
@@ -474,7 +475,7 @@ pub fn hypr_rule(class: &str, width: f64, height: f64, margin: f64) {
         return;
     }
     let hud = format!("class:^({class})$,title:^(Brain)$");
-    for rule in ["float", "pin", "noborder", "noshadow", "noblur", "noanim"] {
+    for rule in ["float", "pin", "nofocus", "noborder", "noshadow", "noblur", "noanim"] {
         let _ = run_capture("hyprctl", &["keyword", "windowrulev2", &format!("{rule}, {hud}")]);
     }
 }
@@ -534,8 +535,25 @@ pub fn hypr_move(title: &str, width: f64, height: f64, margin: f64) -> bool {
 pub fn hypr_focus(title: &str) {
     if hyprland() {
         let sel = format!("title:^({title})$");
-        hypr_dispatch(&[format!("hl.dsp.focus({{ window = '{sel}' }})")], &format!("dispatch focuswindow {sel}"));
+        hypr_dispatch(
+            &[no_focus_prop(&sel, false), format!("hl.dsp.focus({{ window = '{sel}' }})")],
+            &format!("dispatch setprop {sel} nofocus 0; dispatch focuswindow {sel}"),
+        );
     }
+}
+
+/// Lets a window take keyboard focus or not. The idle HUD sits over other apps, and Hyprland would
+/// otherwise focus it when it maps or follows the user to a new workspace, so Ctrl+C and typing
+/// meant for the app underneath would land in Brain.
+pub fn hypr_focusable(title: &str, on: bool) {
+    if hyprland() {
+        let sel = format!("title:^({title})$");
+        hypr_dispatch(&[no_focus_prop(&sel, !on)], &format!("dispatch setprop {sel} nofocus {}", u8::from(!on)));
+    }
+}
+
+fn no_focus_prop(sel: &str, no_focus: bool) -> String {
+    format!("hl.dsp.window.set_prop({{ window = '{sel}', prop = 'no_focus', value = '{no_focus}' }})")
 }
 
 /// Hyprland 0.55+ takes Lua dispatchers via `hyprctl eval`; older versions take `--batch` commands.
