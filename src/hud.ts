@@ -16,7 +16,8 @@ interface Run {
 interface RunReq { prompt: string; spec?: boolean; fork?: boolean; files?: string[]; fg?: boolean; session?: string; engine?: Engine; autonomy?: string; cwd?: string }
 type Mode = 'idle' | 'listening' | 'transcribing' | 'dictating' | 'typing';
 
-const NEXT_LEVEL: Record<string, string> = { read: 'low', low: 'medium' };
+const NEXT_LEVEL: Record<string, string> = { read: 'low', low: 'medium', medium: 'high' };
+const NEXT_LABEL: Record<string, string> = { low: 'Allow edits', medium: 'Allow build & run', high: 'Allow full access' };
 let S: Settings;
 let status: Status = emptyStatus();
 let ctx: Ctx | null = null;
@@ -398,7 +399,7 @@ function runCard(r: Run): HTMLElement {
     const next = NEXT_LEVEL[r.autonomy];
     card.append(h('div', { class: 'why' }, 'Needs your OK'), body(r.text || 'This step needs more permission.'));
     if (next && r.session) {
-      actions.append(btn(next === 'low' ? 'Allow edits' : 'Allow build & run', () => { r.hidden = true; startRun({ prompt: 'Permission granted. Continue the task.', engine: r.engine, session: r.session, autonomy: next, cwd: r.cwd }); }, { kind: 'primary' }));
+      actions.append(btn(NEXT_LABEL[next], () => { r.hidden = true; startRun({ prompt: 'Permission granted. Continue the task.', engine: r.engine, session: r.session, autonomy: next, cwd: r.cwd }); }, { kind: 'primary' }));
     }
     if (term) actions.append(term);
   } else if (r.status === 'error') {

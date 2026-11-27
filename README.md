@@ -53,7 +53,7 @@ By default Brain uses the voice service of your chosen agent, or else any servic
 
 ## Permissions
 
-Brain never runs agents in full-auto mode. You pick one of three levels: **Read only**, **Edit files** or **Build & run**. When an agent needs more, the card asks first. Before an editing run in a git repo, Brain takes a snapshot so **Undo** can restore it.
+Brain starts in **Full access**, so runs never stop to ask: Factory runs with `--auto high`, Claude Code with `--permission-mode bypassPermissions`, Codex with `-s danger-full-access` and Gemini with `--dangerously-skip-permissions`. You can lower it in Settings > Agent to **Read only**, **Edit files** or **Build & run**; then the card asks before the agent goes further. Before an editing run in a git repo, Brain takes a snapshot so **Undo** can restore it.
 
 ## Build
 

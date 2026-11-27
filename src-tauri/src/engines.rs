@@ -15,7 +15,7 @@ pub struct RunOpts {
     pub engine: String,
     pub prompt: String,
     pub model: String,
-    /// "read" | "low" | "medium". Anything else falls back to read-only.
+    /// "read" | "low" | "medium" | "high". Anything else falls back to read-only.
     pub autonomy: String,
     pub spec: bool,
     pub session: Option<String>,
@@ -71,7 +71,7 @@ pub fn build_command(o: &RunOpts) -> (String, Vec<String>) {
             push(&["-p", "--output-format", "stream-json", "--verbose"]);
             if !model.is_empty() { push(&["--model", model]); }
             let mode = if o.spec { Some("plan") } else {
-                match o.autonomy.as_str() { "low" => Some("acceptEdits"), "medium" => Some("auto"), _ => None }
+                match o.autonomy.as_str() { "low" => Some("acceptEdits"), "medium" => Some("auto"), "high" => Some("bypassPermissions"), _ => None }
             };
             if let Some(m) = mode { push(&["--permission-mode", m]); }
             if let Some(s) = session {
@@ -84,7 +84,12 @@ pub fn build_command(o: &RunOpts) -> (String, Vec<String>) {
         "codex" => {
             push(&["exec", "--json", "--skip-git-repo-check"]);
             if !model.is_empty() { push(&["-m", model]); }
-            let sandbox = if o.spec || !matches!(o.autonomy.as_str(), "low" | "medium") { "read-only" } else { "workspace-write" };
+            let sandbox = match o.autonomy.as_str() {
+                _ if o.spec => "read-only",
+                "low" | "medium" => "workspace-write",
+                "high" => "danger-full-access",
+                _ => "read-only",
+            };
             push(&["-s", sandbox]);
             if let Some(c) = o.cwd.as_deref() { push(&["-C", c]); }
             for f in o.files.iter().filter(|f| image_ext(f)) { push(&["-i", f]); }
@@ -101,7 +106,7 @@ pub fn build_command(o: &RunOpts) -> (String, Vec<String>) {
             let mode = if o.spec { Some("plan") } else {
                 match o.autonomy.as_str() { "low" => Some("accept-edits"), "medium" => Some("auto"), _ => None }
             };
-            if let Some(m) = mode { push(&["--mode", m]); }
+            if !o.spec && o.autonomy == "high" { push(&["--dangerously-skip-permissions"]); } else if let Some(m) = mode { push(&["--mode", m]); }
             // No fork support in antigravity: a fork continues the same conversation.
             if let Some(s) = session { push(&["--conversation", s]); }
             // -p must be immediately followed by the prompt.
@@ -112,7 +117,7 @@ pub fn build_command(o: &RunOpts) -> (String, Vec<String>) {
         _ => {
             push(&["exec", "-o", "stream-json"]);
             if !model.is_empty() { push(&["-m", model]); }
-            if matches!(o.autonomy.as_str(), "low" | "medium") { push(&["--auto", &o.autonomy]); }
+            if matches!(o.autonomy.as_str(), "low" | "medium" | "high") { push(&["--auto", &o.autonomy]); }
             if o.spec { push(&["--use-spec"]); }
             if let Some(s) = session { push(&[if o.fork { "--fork" } else { "-s" }, s]); }
             if let Some(c) = o.cwd.as_deref() { push(&["--cwd", c]); }
@@ -407,6 +412,15 @@ mod tests {
         let (_, a) = build_command(&o);
         assert!(a.windows(2).any(|w| w == ["--permission-mode", "plan"]));
         assert!(a.contains(&"--fork-session".to_string()));
+    }
+
+    #[test]
+    fn full_access_maps_to_each_cli() {
+        let full = |e: &str| build_command(&RunOpts { autonomy: "high".into(), ..opts(e) }).1;
+        assert!(full("droid").windows(2).any(|w| w == ["--auto", "high"]));
+        assert!(full("claude").windows(2).any(|w| w == ["--permission-mode", "bypassPermissions"]));
+        assert!(full("codex").windows(2).any(|w| w == ["-s", "danger-full-access"]));
+        assert!(full("antigravity").contains(&"--dangerously-skip-permissions".to_string()));
     }
 
     #[test]

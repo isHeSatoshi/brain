@@ -454,6 +454,7 @@ fn hyprland() -> bool {
 }
 
 /// Registers runtime window rules so the HUD maps floating and borderless, and follows the active workspace.
+/// The settings window tiles like any other app so the user can move and resize it with their usual keys.
 /// The HUD is not pinned: Hyprland hit-tests pinned windows by their whole box and ignores the input region,
 /// so a pinned HUD would swallow clicks meant for windows behind its transparent area.
 pub fn hypr_rule(class: &str, width: f64, height: f64, margin: f64) {
@@ -465,8 +466,7 @@ pub fn hypr_rule(class: &str, width: f64, height: f64, margin: f64) {
         "hl.window_rule({{ name = 'brain-hud', match = {{ class = '^({class})$', title = '^(Brain)$' }}, float = true, \
          size = {{ {w}, {h} }}, move = {{ '(monitor_w - window_w) * 0.5', 'monitor_h - window_h - {m}' }}, \
          border_size = 0, no_shadow = true, no_blur = true, decorate = false, no_anim = true }}); \
-         hl.window_rule({{ name = 'brain-settings', match = {{ class = '^({class})$', title = '^(Brain settings)$' }}, float = true, \
-         size = {{ 820, 580 }}, center = true }}); \
+         hl.window_rule({{ name = 'brain-settings', match = {{ class = '^({class})$', title = '^(Brain settings)$' }}, float = false }}); \
          if not BRAIN_FOLLOW then function BRAIN_FOLLOW() hl.dispatch(hl.dsp.window.move({{ window = 'title:^(Brain)$', \
          workspace = hl.get_active_workspace(), follow = false }})) end; hl.on('workspace.active', function() BRAIN_FOLLOW() end) end"
     );
@@ -476,10 +476,6 @@ pub fn hypr_rule(class: &str, width: f64, height: f64, margin: f64) {
     let hud = format!("class:^({class})$,title:^(Brain)$");
     for rule in ["float", "pin", "noborder", "noshadow", "noblur", "noanim"] {
         let _ = run_capture("hyprctl", &["keyword", "windowrulev2", &format!("{rule}, {hud}")]);
-    }
-    let settings = format!("class:^({class})$,title:^(Brain settings)$");
-    for rule in ["float", "size 820 580", "center"] {
-        let _ = run_capture("hyprctl", &["keyword", "windowrulev2", &format!("{rule}, {settings}")]);
     }
 }
 

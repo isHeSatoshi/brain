@@ -136,8 +136,8 @@ function agentPage() {
     status.engines[eng] ? null : h('div', { class: 'hint' }, h('div', { class: 'rd' }, `To install ${NAMES[eng]}, run this in a terminal, then sign in once:`), code(INSTALL[eng])),
     group('Behavior',
       row('Model', 'Leave empty to use the tool’s default model.', field(S.models[eng] ?? '', 'Default', (v) => change({ models: { ...S.models, [eng]: v } }, false))),
-      row('Permissions', 'What the agent may do without asking. It asks before going further.',
-        seg([['read', 'Read only'], ['low', 'Edit files'], ['medium', 'Build & run']], S.autonomy, (v) => change({ autonomy: v }))),
+      row('Permissions', 'What the agent may do without asking. Full access never stops to ask.',
+        seg([['read', 'Read only'], ['low', 'Edit files'], ['medium', 'Build & run'], ['high', 'Full access']], S.autonomy, (v) => change({ autonomy: v }))),
       row('Work folder', 'Empty: the project of the app you are in, otherwise your home folder.', field(S.default_cwd, 'Automatic', (v) => change({ default_cwd: v }, false)))),
   ];
 }

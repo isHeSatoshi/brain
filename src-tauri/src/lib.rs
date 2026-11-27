@@ -41,7 +41,7 @@ impl Default for Settings {
         Self {
             engine: "droid".into(),
             models: HashMap::new(),
-            autonomy: "low".into(),
+            autonomy: "high".into(),
             voice: String::new(),
             smart_clean: true,
             duck: true,
@@ -229,7 +229,7 @@ fn run_agent(app: AppHandle, st: State<Brain>, mut opts: RunOpts) -> Result<u64,
     if opts.cwd.as_deref().map(str::is_empty).unwrap_or(true) {
         opts.cwd = Some(if s.default_cwd.is_empty() { platform::home_dir().to_string_lossy().into() } else { s.default_cwd.clone() });
     }
-    if !opts.spec && matches!(opts.autonomy.as_str(), "low" | "medium") {
+    if !opts.spec && matches!(opts.autonomy.as_str(), "low" | "medium" | "high") {
         if let Some(snap) = opts.cwd.as_deref().and_then(rewind::take) {
             let mut snaps = lock(&st.snaps);
             snaps.insert(run, snap);

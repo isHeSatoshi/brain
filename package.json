@@ -1,6 +1,6 @@
 {
   "name": "brain",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "private": true,
   "type": "module",
   "description": "Brain — Ultra-lightweight cross-platform (Linux, macOS, Windows) voice-to-agent HUD for Factory Droid, Claude Code, Codex/OpenAI, and Gemini Antigravity",
