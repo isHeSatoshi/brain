@@ -24,6 +24,7 @@ use platform::{config_dir, ActiveWindow};
 pub struct Settings {
     pub engine: String,
     pub models: HashMap<String, String>,
+    pub efforts: HashMap<String, String>,
     pub autonomy: String,
     pub voice: String,
     pub smart_clean: bool,
@@ -41,6 +42,7 @@ impl Default for Settings {
         Self {
             engine: "droid".into(),
             models: HashMap::new(),
+            efforts: HashMap::new(),
             autonomy: "high".into(),
             voice: String::new(),
             smart_clean: true,
@@ -232,6 +234,9 @@ fn run_agent(app: AppHandle, st: State<Brain>, mut opts: RunOpts) -> Result<u64,
     }
     if opts.model.is_empty() {
         opts.model = s.models.get(&opts.engine).cloned().unwrap_or_default();
+    }
+    if opts.effort.is_empty() {
+        opts.effort = s.efforts.get(&opts.engine).cloned().unwrap_or_default();
     }
     if opts.autonomy.is_empty() {
         opts.autonomy = s.autonomy.clone();

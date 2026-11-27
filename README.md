@@ -37,7 +37,7 @@ Open Brain from your app launcher. Its settings window walks you through three s
 - Say things like "stay with me", "send to background", "stop", "plan …", "look at my screen", "undo", "fork and try …", or "use Claude …".
 - Drop files on the bar to attach them.
 
-Everything is set in Brain's settings window: engine, model, permissions, voice, shortcuts, launch at login and work folder. On Hyprland, Brain registers its shortcuts with the compositor itself, so you don't need to edit any config.
+Everything is set in Brain's settings window: engine, model and thinking effort (dropdowns per agent), permissions, voice, shortcuts, launch at login and work folder. On Hyprland, Brain registers its shortcuts with the compositor itself, so you don't need to edit any config.
 
 ## Voice
 

@@ -1,7 +1,7 @@
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import { btn, h, icon } from './ui';
-import { emptyStatus, logo, NAMES, ORDER, VOICE_NAMES, VOICES, voiceReady, type Engine, type Settings, type Status, type Voice } from './shared';
+import { EFFORTS, emptyStatus, logo, MODELS, NAMES, ORDER, VOICE_NAMES, VOICES, voiceReady, type Engine, type Settings, type Status, type Voice } from './shared';
 
 type Page = 'start' | 'agent' | 'voice' | 'shortcuts' | 'general';
 const PAGES: [Page, string][] = [['start', 'Get started'], ['agent', 'Agent'], ['voice', 'Voice'], ['shortcuts', 'Shortcuts'], ['general', 'General']];
@@ -65,6 +65,11 @@ function toggle(on: boolean, onflip: (v: boolean) => void) {
 }
 function field(value: string, placeholder: string, onset: (v: string) => void) {
   return h('input', { class: 'field', value, placeholder, spellcheck: 'false', onchange: (e: Event) => onset((e.target as HTMLInputElement).value.trim()) });
+}
+function select(options: [string, string][], value: string, onpick: (v: string) => void) {
+  const opts = options.some(([v]) => v === value) || !value ? options : [...options, [value, value] as [string, string]];
+  return h('select', { class: 'field', onchange: (e: Event) => onpick((e.target as HTMLSelectElement).value) },
+    ...opts.map(([v, label]) => h('option', { value: v, selected: v === value || (!value && !v) }, label)));
 }
 const mods = () => (status.platform === 'macos' ? 'Cmd' : 'Super');
 function keyRecorder(value: string, onset: (v: string) => void) {
@@ -135,7 +140,8 @@ function agentPage() {
     cards,
     status.engines[eng] ? null : h('div', { class: 'hint' }, h('div', { class: 'rd' }, `To install ${NAMES[eng]}, run this in a terminal, then sign in once:`), code(INSTALL[eng])),
     group('Behavior',
-      row('Model', 'Leave empty to use the tool’s default model.', field(S.models[eng] ?? '', 'Default', (v) => change({ models: { ...S.models, [eng]: v } }, false))),
+      row('Model', 'Which model the agent runs.', select(MODELS[eng], S.models[eng] ?? '', (v) => change({ models: { ...S.models, [eng]: v } }, false))),
+      row('Effort', 'How hard the model thinks. Higher is slower but smarter.', select(EFFORTS[eng], S.efforts[eng] ?? '', (v) => change({ efforts: { ...S.efforts, [eng]: v } }, false))),
       row('Permissions', 'What the agent may do without asking. Full access never stops to ask.',
         seg([['read', 'Read only'], ['low', 'Edit files'], ['medium', 'Build & run'], ['high', 'Full access']], S.autonomy, (v) => change({ autonomy: v }))),
       row('Work folder', 'Empty: the project of the app you are in, otherwise your home folder.', field(S.default_cwd, 'Automatic', (v) => change({ default_cwd: v }, false)))),

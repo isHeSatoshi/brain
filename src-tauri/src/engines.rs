@@ -15,6 +15,7 @@ pub struct RunOpts {
     pub engine: String,
     pub prompt: String,
     pub model: String,
+    pub effort: String,
     /// "read" | "low" | "medium" | "high". Anything else falls back to read-only.
     pub autonomy: String,
     pub spec: bool,
@@ -51,6 +52,7 @@ pub fn build_command(o: &RunOpts) -> (String, Vec<String>) {
     let mut a: Vec<String> = Vec::new();
     let mut push = |v: &[&str]| a.extend(v.iter().map(|s| s.to_string()));
     let model = o.model.trim();
+    let effort = o.effort.trim();
     let session = o.session.as_deref().filter(|s| !s.is_empty());
     let mut prompt = o.prompt.clone();
     let attach_in_prompt: Vec<&String> = o
@@ -70,6 +72,7 @@ pub fn build_command(o: &RunOpts) -> (String, Vec<String>) {
         "claude" => {
             push(&["-p", "--output-format", "stream-json", "--verbose"]);
             if !model.is_empty() { push(&["--model", model]); }
+            if !effort.is_empty() { push(&["--effort", effort]); }
             let mode = if o.spec { Some("plan") } else {
                 match o.autonomy.as_str() { "low" => Some("acceptEdits"), "medium" => Some("auto"), "high" => Some("bypassPermissions"), _ => None }
             };
@@ -84,6 +87,7 @@ pub fn build_command(o: &RunOpts) -> (String, Vec<String>) {
         "codex" => {
             push(&["exec", "--json", "--skip-git-repo-check"]);
             if !model.is_empty() { push(&["-m", model]); }
+            if !effort.is_empty() { let cfg = format!("model_reasoning_effort={effort}"); push(&["-c", &cfg]); }
             let sandbox = match o.autonomy.as_str() {
                 _ if o.spec => "read-only",
                 "low" | "medium" => "workspace-write",
@@ -103,6 +107,7 @@ pub fn build_command(o: &RunOpts) -> (String, Vec<String>) {
         "antigravity" => {
             push(&["--output-format", "stream-json"]);
             if !model.is_empty() { push(&["--model", model]); }
+            if !effort.is_empty() { push(&["--effort", effort]); }
             let mode = if o.spec { Some("plan") } else {
                 match o.autonomy.as_str() { "low" => Some("accept-edits"), "medium" => Some("auto"), _ => None }
             };
@@ -117,6 +122,7 @@ pub fn build_command(o: &RunOpts) -> (String, Vec<String>) {
         _ => {
             push(&["exec", "-o", "stream-json"]);
             if !model.is_empty() { push(&["-m", model]); }
+            if !effort.is_empty() { push(&["-r", effort]); }
             if matches!(o.autonomy.as_str(), "low" | "medium" | "high") { push(&["--auto", &o.autonomy]); }
             if o.spec { push(&["--use-spec"]); }
             if let Some(s) = session { push(&[if o.fork { "--fork" } else { "-s" }, s]); }
@@ -421,6 +427,15 @@ mod tests {
         assert!(full("claude").windows(2).any(|w| w == ["--permission-mode", "bypassPermissions"]));
         assert!(full("codex").windows(2).any(|w| w == ["-s", "danger-full-access"]));
         assert!(full("antigravity").contains(&"--dangerously-skip-permissions".to_string()));
+    }
+
+    #[test]
+    fn model_and_effort_flags() {
+        let o = |e: &str| RunOpts { model: "m".into(), effort: "medium".into(), ..opts(e) };
+        assert!(build_command(&o("droid")).1.windows(2).any(|w| w == ["-r", "medium"]));
+        assert!(build_command(&o("claude")).1.windows(2).any(|w| w == ["--effort", "medium"]));
+        assert!(build_command(&o("codex")).1.windows(2).any(|w| w == ["-c", "model_reasoning_effort=medium"]));
+        assert!(build_command(&o("antigravity")).1.windows(2).any(|w| w == ["--effort", "medium"]));
     }
 
     #[test]
