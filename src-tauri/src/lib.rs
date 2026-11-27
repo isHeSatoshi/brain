@@ -25,9 +25,7 @@ pub struct Settings {
     pub engine: String,
     pub models: HashMap<String, String>,
     pub autonomy: String,
-    pub stt_cmd: String,
-    pub whisper_model: String,
-    pub language: String,
+    pub voice: String,
     pub smart_clean: bool,
     pub duck: bool,
     pub sounds: bool,
@@ -44,9 +42,7 @@ impl Default for Settings {
             engine: "droid".into(),
             models: HashMap::new(),
             autonomy: "low".into(),
-            stt_cmd: String::new(),
-            whisper_model: String::new(),
-            language: "auto".into(),
+            voice: String::new(),
             smart_clean: true,
             duck: true,
             sounds: true,
@@ -149,19 +145,6 @@ fn save_settings(app: AppHandle, st: State<Brain>, settings: Settings) -> Result
 }
 
 #[tauri::command]
-async fn setup_voice(app: AppHandle, st: State<'_, Brain>) -> Result<String, String> {
-    let lang = lock(&st.settings).language.clone();
-    let app2 = app.clone();
-    tauri::async_runtime::spawn_blocking(move || {
-        stt::setup(&lang, &|msg| {
-            let _ = app2.emit("voice", msg);
-        })
-    })
-    .await
-    .map_err(|e| e.to_string())?
-}
-
-#[tauri::command]
 fn refocus(st: State<Brain>) {
     let pid = lock(&st.window).pid;
     platform::refocus(pid);
@@ -170,6 +153,7 @@ fn refocus(st: State<Brain>) {
 #[derive(Serialize)]
 struct Status {
     engines: HashMap<String, bool>,
+    voices: HashMap<String, bool>,
     stt: String,
     platform: String,
     hyprland: bool,
@@ -182,7 +166,8 @@ fn status(app: AppHandle, st: State<Brain>) -> Status {
     let s = lock(&st.settings).clone();
     Status {
         engines: ENGINES.iter().map(|e| (e.to_string(), platform::which(e).is_some())).collect(),
-        stt: stt::backend(&s.stt_cmd, &s.whisper_model),
+        voices: stt::PROVIDERS.iter().map(|p| (p.to_string(), stt::signed_in(p))).collect(),
+        stt: stt::resolve(&s.voice, &s.engine).unwrap_or("none").into(),
         platform: std::env::consts::OS.into(),
         hyprland: std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE").is_some(),
         config: config_dir().to_string_lossy().into(),
@@ -221,7 +206,8 @@ async fn stop_recording(st: State<'_, Brain>, clean: bool) -> Result<String, Str
     let pcm = lock(&st.rec).stop();
     unduck(&st);
     let s = lock(&st.settings).clone();
-    let text = tauri::async_runtime::spawn_blocking(move || stt::transcribe(&pcm, &s.stt_cmd, &s.whisper_model, &s.language))
+    let provider = stt::resolve(&s.voice, &s.engine).unwrap_or_default();
+    let text = tauri::async_runtime::spawn_blocking(move || stt::transcribe(provider, &pcm))
         .await
         .map_err(|e| e.to_string())??;
     Ok(if clean && lock(&st.settings).smart_clean { stt::smart_clean(&text) } else { text })
@@ -654,7 +640,7 @@ pub fn run() {
                 }
             }
             show_hud(&h, false);
-            platform::hypr_pin("Brain");
+            platform::hypr_float("Brain");
             if first_run {
                 let _ = std::fs::create_dir_all(config_dir());
                 let _ = std::fs::write(file("settings.json"), serde_json::to_string_pretty(&settings).unwrap_or_default());
@@ -685,7 +671,6 @@ pub fn run() {
             open_terminal,
             open_path,
             resize_hud,
-            setup_voice,
             refocus,
             open_settings,
             summon,

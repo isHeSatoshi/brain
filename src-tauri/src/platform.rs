@@ -453,18 +453,22 @@ fn hyprland() -> bool {
     cfg!(target_os = "linux") && std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE").is_some()
 }
 
-/// Registers a runtime window rule so the HUD maps floating, pinned and borderless. Call before showing it.
+/// Registers runtime window rules so the HUD maps floating and borderless, and follows the active workspace.
+/// The HUD is not pinned: Hyprland hit-tests pinned windows by their whole box and ignores the input region,
+/// so a pinned HUD would swallow clicks meant for windows behind its transparent area.
 pub fn hypr_rule(class: &str, width: f64, height: f64, margin: f64) {
     if !hyprland() {
         return;
     }
     let (w, h, m) = (width as i64, height as i64, margin as i64);
     let lua = format!(
-        "hl.window_rule({{ name = 'brain-hud', match = {{ class = '^({class})$', title = '^(Brain)$' }}, float = true, pin = true, \
+        "hl.window_rule({{ name = 'brain-hud', match = {{ class = '^({class})$', title = '^(Brain)$' }}, float = true, \
          size = {{ {w}, {h} }}, move = {{ '(monitor_w - window_w) * 0.5', 'monitor_h - window_h - {m}' }}, \
          border_size = 0, no_shadow = true, no_blur = true, decorate = false, no_anim = true }}); \
          hl.window_rule({{ name = 'brain-settings', match = {{ class = '^({class})$', title = '^(Brain settings)$' }}, float = true, \
-         size = {{ 820, 580 }}, center = true }})"
+         size = {{ 820, 580 }}, center = true }}); \
+         if not BRAIN_FOLLOW then function BRAIN_FOLLOW() hl.dispatch(hl.dsp.window.move({{ window = 'title:^(Brain)$', \
+         workspace = hl.get_active_workspace(), follow = false }})) end; hl.on('workspace.active', function() BRAIN_FOLLOW() end) end"
     );
     if run_capture("hyprctl", &["eval", &lua]).map(|o| o.trim() == "ok").unwrap_or(false) {
         return;
@@ -479,8 +483,8 @@ pub fn hypr_rule(class: &str, width: f64, height: f64, margin: f64) {
     }
 }
 
-/// Floats and pins the HUD on Hyprland, which ignores client-side always-on-top.
-pub fn hypr_pin(title: &str) {
+/// Floats the HUD on Hyprland. Before the Lua config (0.55) there is no workspace hook, so it is pinned instead.
+pub fn hypr_float(title: &str) {
     if !hyprland() {
         return;
     }
@@ -498,10 +502,9 @@ pub fn hypr_pin(title: &str) {
                 legacy.push_str(&format!("dispatch setfloating {sel};"));
             }
             if c["pinned"] != true {
-                lua.push(format!("hl.dsp.window.pin({{ window = '{sel}', action = 'enable' }})"));
                 legacy.push_str(&format!("dispatch pin {sel};"));
             }
-            if !lua.is_empty() {
+            if !lua.is_empty() || !legacy.is_empty() {
                 hypr_dispatch(&lua, &legacy);
             }
             return;
@@ -524,7 +527,10 @@ pub fn hypr_move(title: &str, width: f64, height: f64, margin: f64) -> bool {
     let y = my + mh - height - margin;
     let sel = format!("title:^({title})$");
     let (x, y) = (x as i64, y as i64);
-    let lua = [format!("hl.dsp.window.move({{ window = '{sel}', x = {x}, y = {y} }})")];
+    let lua = [
+        format!("hl.dsp.window.move({{ window = '{sel}', workspace = hl.get_active_workspace(), follow = false }})"),
+        format!("hl.dsp.window.move({{ window = '{sel}', x = {x}, y = {y} }})"),
+    ];
     hypr_dispatch(&lua, &format!("dispatch movewindowpixel exact {x} {y},{sel}"))
 }
 

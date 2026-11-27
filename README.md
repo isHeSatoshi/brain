@@ -41,9 +41,15 @@ Everything is set in Brain's settings window: engine, model, permissions, voice,
 
 ## Voice
 
-Speech-to-text runs on your machine with whisper.cpp. Open Settings and click **Set up voice**. Brain downloads a Whisper model and, on Linux and Windows, a prebuilt whisper.cpp into its config folder (see below). On macOS it opens a terminal running `brew install whisper-cpp`.
+Brain sends your recording to the speech-to-text service of an agent you are signed in to, using the login its CLI already saved. There are no API keys and nothing to download. Pick the service under **Settings → Voice**:
 
-Advanced settings let you use your own speech command (it receives `{file}` and prints text) or your own model file.
+| Voice | Signed in with | Service |
+| --- | --- | --- |
+| Factory | `droid` | Factory's dictation API |
+| Claude | `claude` (Pro/Max) | The streaming service behind Claude Code's `/voice` |
+| ChatGPT | `codex login` (ChatGPT plan) | The dictation service the Codex app uses |
+
+By default Brain uses the voice service of your chosen agent, or else any service you are signed in to. The Claude and ChatGPT services are the private ones their own apps use, so they may change without notice. On Linux, reading the Factory login needs `secret-tool` (package `libsecret`).
 
 ## Permissions
 
@@ -68,4 +74,4 @@ Command line (talks to the running instance): `brain summon | settings | dictate
 - **macOS:** Grant Microphone and Accessibility permission (for pasting) when asked.
 - **Windows:** WebView2 is installed on first run if it is missing.
 
-Settings, threads and voice files live in `~/.config/brain` on Linux, `~/Library/Application Support/brain` on macOS and `%APPDATA%\brain` on Windows.
+Settings and threads live in `~/.config/brain` on Linux, `~/Library/Application Support/brain` on macOS and `%APPDATA%\brain` on Windows.

@@ -194,44 +194,16 @@ pub fn encode_wav_pcm16(pcm: &[i16], sample_rate: u32) -> Vec<u8> {
     wav
 }
 
-/// Splits 16kHz mono PCM into <=30s WAV chunks, skipping silent chunks on-device.
-pub fn split_wav_chunks_skip_silence(
-    pcm: &[i16],
-    sample_rate: u32,
-    chunk_secs: usize,
-    silence_rms_threshold: f32,
-) -> (Vec<Vec<u8>>, usize) {
-    let chunk_samples = (sample_rate as usize) * chunk_secs.max(1);
-    let min_samples = (sample_rate as usize) / 8;
-    let mut speech_chunks = Vec::new();
-    let mut skipped_silent = 0usize;
-
-    for slice in pcm.chunks(chunk_samples) {
-        if slice.len() < min_samples || compute_rms(slice) < silence_rms_threshold {
-            skipped_silent += 1;
-            continue;
-        }
-        speech_chunks.push(encode_wav_pcm16(slice, sample_rate));
-    }
-    (speech_chunks, skipped_silent)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn skips_silent_chunks_and_encodes_valid_wav() {
-        let sr = 16_000;
-        let mut pcm = vec![0i16; sr * 30];
-        for i in 0..(sr * 2) {
-            let v = ((i as f32 * 440.0 * 2.0 * std::f32::consts::PI) / sr as f32).sin();
-            pcm.push((v * 12_000.0) as i16);
-        }
-        let (chunks, skipped) = split_wav_chunks_skip_silence(&pcm, sr as u32, 30, 0.008);
-        assert_eq!(skipped, 1);
-        assert_eq!(chunks.len(), 1);
-        assert_eq!(&chunks[0][0..4], b"RIFF");
-        assert_eq!(&chunks[0][8..12], b"WAVE");
+    fn encodes_valid_wav() {
+        let wav = encode_wav_pcm16(&[0, 1000, -1000], 16_000);
+        assert_eq!(&wav[0..4], b"RIFF");
+        assert_eq!(&wav[8..12], b"WAVE");
+        assert_eq!(wav.len(), 44 + 6);
+        assert!(compute_rms(&[0; 100]) == 0.0);
     }
 }

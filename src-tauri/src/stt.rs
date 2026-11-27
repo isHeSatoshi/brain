@@ -1,120 +1,305 @@
-use std::path::{Path, PathBuf};
+//! Speech-to-text through the cloud service of a coding agent the user already signed in to.
+//! Brain reuses the login each CLI saved on this computer, so there are no API keys.
+
+use std::io::ErrorKind;
+use std::path::PathBuf;
 use std::process::Command;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use crate::audio::{split_wav_chunks_skip_silence, TARGET_SAMPLE_RATE};
-use crate::platform::{config_dir, hide_console, home_dir, which};
+use base64::Engine as _;
+use serde_json::Value;
 
-const SILENCE_RMS: f32 = 0.006;
+use crate::audio::{compute_rms, encode_wav_pcm16, TARGET_SAMPLE_RATE};
+use crate::platform::{hide_console, home_dir, which};
 
-/// Finds a whisper.cpp ggml model in the usual places, smallest file first for speed.
-pub fn find_model(explicit: &str) -> Option<PathBuf> {
-    if !explicit.is_empty() && Path::new(explicit).is_file() {
-        return Some(PathBuf::from(explicit));
+/// Voice services, keyed like the engines: Factory, Claude, ChatGPT (Codex).
+pub const PROVIDERS: [&str; 3] = ["droid", "claude", "codex"];
+const SILENCE_RMS: f32 = 0.004;
+
+fn now_secs() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+}
+
+fn read_json(p: PathBuf) -> Option<Value> {
+    serde_json::from_str(&std::fs::read_to_string(p).ok()?).ok()
+}
+
+#[allow(dead_code)]
+fn output(cmd: &str, args: &[&str]) -> Option<String> {
+    let mut c = Command::new(cmd);
+    hide_console(&mut c);
+    let out = c.args(args).output().ok()?;
+    out.status.success().then(|| String::from_utf8_lossy(&out.stdout).trim().to_string())
+}
+
+/// Seconds until a JWT expires (negative once expired). Unknown formats count as valid.
+fn jwt_ttl(token: &str) -> i64 {
+    let exp = token
+        .split('.')
+        .nth(1)
+        .and_then(|p| base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(p.trim_end_matches('=')).ok())
+        .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+        .and_then(|v| v["exp"].as_i64());
+    exp.map(|e| e - now_secs() as i64).unwrap_or(i64::MAX)
+}
+
+/// Runs a CLI so it refreshes its own login, the way the user would.
+fn nudge(cmd: &str, args: &[&str]) {
+    if let Some(bin) = which(cmd) {
+        let mut c = Command::new(bin);
+        hide_console(&mut c);
+        let _ = c.args(args).stdin(std::process::Stdio::null()).output();
     }
-    let h = home_dir();
-    let dirs = [
-        config_dir().join("models"),
-        h.join(".cache/whisper"),
-        h.join(".cache/whisper.cpp"),
-        h.join(".local/share/whisper.cpp/models"),
-        h.join("whisper.cpp/models"),
-        PathBuf::from("/usr/share/whisper.cpp/models"),
-        PathBuf::from("/usr/local/share/whisper.cpp/models"),
-        PathBuf::from("/opt/homebrew/share/whisper-cpp"),
-    ];
-    let mut found: Vec<(u64, PathBuf)> = dirs
-        .iter()
-        .filter_map(|d| std::fs::read_dir(d).ok())
-        .flatten()
-        .flatten()
-        .map(|e| e.path())
-        .filter(|p| {
-            let n = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
-            n.starts_with("ggml-") && n.ends_with(".bin")
+}
+
+// ---------- Factory ----------
+
+fn factory_dir() -> PathBuf {
+    std::env::var_os("FACTORY_HOME").map(PathBuf::from).unwrap_or_else(|| home_dir().join(".factory"))
+}
+
+#[cfg(windows)]
+fn windows_credential(target: &str) -> Option<String> {
+    use windows_sys::Win32::Security::Credentials::{CredFree, CredReadW, CREDENTIALW, CRED_TYPE_GENERIC};
+    let wide: Vec<u16> = target.encode_utf16().chain(Some(0)).collect();
+    let mut cred: *mut CREDENTIALW = std::ptr::null_mut();
+    // SAFETY: `wide` is NUL-terminated and `cred` is freed with CredFree after the blob is copied.
+    unsafe {
+        if CredReadW(wide.as_ptr(), CRED_TYPE_GENERIC, 0, &mut cred) == 0 || cred.is_null() {
+            return None;
+        }
+        let c = &*cred;
+        let blob = std::slice::from_raw_parts(c.CredentialBlob, c.CredentialBlobSize as usize).to_vec();
+        CredFree(cred as _);
+        String::from_utf8(blob).ok()
+    }
+}
+
+/// The OS keyring entry written by the CLI's keytar module.
+fn keyring(service: &str, account: &str) -> Option<String> {
+    #[cfg(target_os = "macos")]
+    return output("/usr/bin/security", &["find-generic-password", "-s", service, "-a", account, "-w"]);
+    #[cfg(windows)]
+    return windows_credential(&format!("{service}/{account}"));
+    #[cfg(all(unix, not(target_os = "macos")))]
+    return output("secret-tool", &["lookup", "service", service, "account", account]);
+}
+
+fn factory_store() -> Option<(PathBuf, &'static str)> {
+    let d = factory_dir();
+    [("auth.v2.keyring", "keyring"), ("auth.v2.loginkeychain", "security"), ("auth.v2.file", "file")]
+        .into_iter()
+        .map(|(f, k)| (d.join(f), k))
+        .find(|(p, _)| p.is_file())
+}
+
+/// droid keeps its login AES-256-GCM encrypted as `iv:tag:data` (16-byte IV), with the key in the OS keyring or a key file.
+fn factory_token() -> Result<String, String> {
+    use aes_gcm::aead::{consts::U16, generic_array::GenericArray, Aead, KeyInit};
+    type Cipher = aes_gcm::AesGcm<aes_gcm::aes::Aes256, U16>;
+    let (path, kind) = factory_store().ok_or("Sign in to Factory first: run droid once.")?;
+    let key = match kind {
+        "keyring" => keyring("Factory CLI", "auth-encryption-key"),
+        "security" => keyring("Factory CLI", "auth-encryption-key-security-cli"),
+        _ => std::fs::read_to_string(factory_dir().join("auth.v2.key")).ok(),
+    }
+    .ok_or("Brain could not read the Factory login from the system keyring.")?;
+    let b64 = |s: &str| base64::engine::general_purpose::STANDARD.decode(s.trim()).map_err(|e| e.to_string());
+    let raw = std::fs::read_to_string(&path).map_err(|e| e.to_string())?;
+    let parts: Vec<&str> = raw.trim().split(':').collect();
+    let [iv, tag, data] = parts[..] else { return Err("Unknown Factory login format.".into()) };
+    let (iv, mut sealed) = (b64(iv)?, b64(data)?);
+    if iv.len() != 16 {
+        return Err("Unknown Factory login format.".into());
+    }
+    sealed.extend(b64(tag)?);
+    let plain = Cipher::new_from_slice(&b64(&key)?)
+        .map_err(|e| e.to_string())?
+        .decrypt(GenericArray::from_slice(&iv), sealed.as_slice())
+        .map_err(|_| "Brain could not unlock the Factory login.")?;
+    let v: Value = serde_json::from_slice(&plain).map_err(|e| e.to_string())?;
+    v["access_token"].as_str().map(str::to_string).ok_or_else(|| "Sign in to Factory first: run droid once.".into())
+}
+
+fn factory(wav: Vec<u8>) -> Result<String, String> {
+    let mut token = factory_token()?;
+    if jwt_ttl(&token) < 60 {
+        nudge("droid", &["doctor"]);
+        token = factory_token()?;
+    }
+    let v = upload("https://api.factory.ai/api/audio/transcriptions", &token, &[], wav)?;
+    Ok(v["text"].as_str().unwrap_or("").to_string())
+}
+
+// ---------- ChatGPT (Codex) ----------
+
+fn codex_auth() -> Option<Value> {
+    let home = std::env::var_os("CODEX_HOME").map(PathBuf::from).unwrap_or_else(|| home_dir().join(".codex"));
+    read_json(home.join("auth.json")).filter(|v| v["tokens"]["access_token"].is_string())
+}
+
+/// The ChatGPT dictation endpoint Codex uses when signed in with a ChatGPT plan.
+fn codex(wav: Vec<u8>) -> Result<String, String> {
+    let auth = codex_auth().ok_or("Sign in to ChatGPT first: run codex login.")?;
+    let token = auth["tokens"]["access_token"].as_str().unwrap_or_default();
+    if jwt_ttl(token) < 60 {
+        return Err("Your ChatGPT login expired. Run codex once to refresh it.".into());
+    }
+    let account = auth["tokens"]["account_id"].as_str().unwrap_or_default();
+    let headers: Vec<(&str, &str)> = if account.is_empty() { vec![] } else { vec![("ChatGPT-Account-Id", account)] };
+    let v = upload("https://chatgpt.com/backend-api/transcribe", token, &headers, wav)?;
+    Ok(v["text"].as_str().unwrap_or("").to_string())
+}
+
+fn upload(url: &str, token: &str, headers: &[(&str, &str)], wav: Vec<u8>) -> Result<Value, String> {
+    let boundary = format!("brain{}", now_secs());
+    let mut body = format!(
+        "--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"voice.wav\"\r\nContent-Type: audio/wav\r\n\r\n"
+    )
+    .into_bytes();
+    body.extend(wav);
+    body.extend(format!("\r\n--{boundary}--\r\n").into_bytes());
+    let mut req = ureq::post(url)
+        .timeout(Duration::from_secs(60))
+        .set("Authorization", &format!("Bearer {token}"))
+        .set("Content-Type", &format!("multipart/form-data; boundary={boundary}"))
+        .set("User-Agent", concat!("brain/", env!("CARGO_PKG_VERSION")));
+    for (k, v) in headers {
+        req = req.set(k, v);
+    }
+    match req.send_bytes(&body) {
+        Ok(r) => r.into_json().map_err(|e| e.to_string()),
+        Err(ureq::Error::Status(401 | 403, _)) => Err("The voice service turned down your login. Sign in to that agent again.".into()),
+        Err(ureq::Error::Status(code, r)) => {
+            Err(format!("Voice service error {code}: {}", r.into_string().unwrap_or_default().chars().take(200).collect::<String>()))
+        }
+        Err(e) => Err(format!("Could not reach the voice service: {e}")),
+    }
+}
+
+// ---------- Claude ----------
+
+fn claude_creds() -> Option<Value> {
+    #[cfg(target_os = "macos")]
+    if let Some(v) = output("/usr/bin/security", &["find-generic-password", "-s", "Claude Code-credentials", "-w"])
+        .and_then(|s| serde_json::from_str(&s).ok())
+    {
+        return Some(v);
+    }
+    let dir = std::env::var_os("CLAUDE_CONFIG_DIR").map(PathBuf::from).unwrap_or_else(|| home_dir().join(".claude"));
+    read_json(dir.join(".credentials.json"))
+}
+
+fn claude_token() -> Option<String> {
+    let v = claude_creds()?;
+    let o = &v["claudeAiOauth"];
+    let expires = o["expiresAt"].as_u64().unwrap_or(0) / 1000;
+    if expires < now_secs() + 120 {
+        return None;
+    }
+    o["accessToken"].as_str().map(str::to_string)
+}
+
+/// The streaming endpoint behind Claude Code's /voice, fed the whole clip and then flushed.
+fn claude(pcm: &[i16]) -> Result<String, String> {
+    use tungstenite::client::IntoClientRequest;
+    use tungstenite::{stream::MaybeTlsStream, Message};
+    if claude_creds().is_none() {
+        return Err("Sign in to Claude first: run claude once.".into());
+    }
+    let token = claude_token()
+        .or_else(|| {
+            nudge("claude", &["auth", "status"]);
+            claude_token()
         })
-        .map(|p| (std::fs::metadata(&p).map(|m| m.len()).unwrap_or(u64::MAX), p))
-        .collect();
-    found.sort();
-    found.into_iter().next().map(|(_, p)| p)
-}
-
-/// Describes which local STT backend Brain will use, for the settings screen.
-pub fn backend(custom_cmd: &str, model: &str) -> String {
-    if !custom_cmd.trim().is_empty() {
-        return "custom command".into();
+        .or_else(|| {
+            // Any real request makes Claude Code refresh its login.
+            nudge("claude", &["-p", "Reply with just: ok", "--model", "haiku"]);
+            claude_token()
+        })
+        .ok_or("Your Claude login expired. Run claude once to refresh it.")?;
+    let url = "wss://api.anthropic.com/api/ws/speech_to_text/voice_stream?encoding=linear16&sample_rate=16000&channels=1&endpointing_ms=300&utterance_end_ms=1000&use_conversation_engine=true";
+    let mut req = url.into_client_request().map_err(|e| e.to_string())?;
+    let h = req.headers_mut();
+    for (k, v) in [("Authorization", format!("Bearer {token}")), ("x-app", "cli".into()), ("User-Agent", "claude-cli/brain (external, cli)".into())] {
+        h.insert(k, v.parse().map_err(|_| "bad header".to_string())?);
     }
-    if whisper_bin().is_some() {
-        return match find_model(model) {
-            Some(m) => format!("whisper · {}", m.file_name().unwrap_or_default().to_string_lossy().trim_start_matches("ggml-").trim_end_matches(".bin")),
-            None => "whisper (no voice model)".into(),
+    let (mut ws, _) = tungstenite::connect(req).map_err(|e| match e {
+        tungstenite::Error::Http(r) if r.status() == 401 => "Claude turned down your login. Run claude to sign in again.".to_string(),
+        e => format!("Could not reach Claude voice: {e}"),
+    })?;
+    let bytes: Vec<u8> = pcm.iter().flat_map(|s| s.to_le_bytes()).collect();
+    for chunk in bytes.chunks(6400) {
+        ws.send(Message::Binary(chunk.to_vec().into())).map_err(|e| e.to_string())?;
+    }
+    ws.send(Message::Text(r#"{"type":"CloseStream"}"#.into())).map_err(|e| e.to_string())?;
+    if let MaybeTlsStream::Rustls(s) = ws.get_mut() {
+        let _ = s.get_mut().set_read_timeout(Some(Duration::from_secs(3)));
+    }
+    let (mut done, mut pending) = (Vec::<String>::new(), String::new());
+    let deadline = Instant::now() + Duration::from_secs(25);
+    while Instant::now() < deadline {
+        let msg = match ws.read() {
+            Ok(Message::Text(t)) => t.to_string(),
+            Ok(Message::Binary(b)) => String::from_utf8_lossy(&b).to_string(),
+            Ok(Message::Close(_)) => break,
+            Ok(_) => continue,
+            Err(tungstenite::Error::Io(e)) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => break,
+            Err(tungstenite::Error::ConnectionClosed | tungstenite::Error::AlreadyClosed) => break,
+            Err(e) => return Err(format!("Claude voice: {e}")),
         };
-    }
-    if which("whisper").is_some() {
-        return "openai-whisper".into();
-    }
-    "none".into()
-}
-
-fn run(mut cmd: Command) -> Result<String, String> {
-    hide_console(&mut cmd);
-    let out = cmd.output().map_err(|e| e.to_string())?;
-    if !out.status.success() {
-        let err = String::from_utf8_lossy(&out.stderr);
-        return Err(err.lines().last().unwrap_or("STT command failed").to_string());
-    }
-    Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
-}
-
-fn transcribe_file(wav: &Path, custom_cmd: &str, model: &str, lang: &str) -> Result<String, String> {
-    let file = wav.to_string_lossy().to_string();
-    if !custom_cmd.trim().is_empty() {
-        let line = if custom_cmd.contains("{file}") {
-            custom_cmd.replace("{file}", &format!("\"{file}\""))
-        } else {
-            format!("{custom_cmd} \"{file}\"")
-        };
-        let mut c = if cfg!(windows) { Command::new("cmd") } else { Command::new("sh") };
-        c.args([if cfg!(windows) { "/C" } else { "-c" }, &line]);
-        return run(c);
-    }
-    let lang = if lang.is_empty() { "auto" } else { lang };
-    if let Some(path) = whisper_bin() {
-        let m = find_model(model).ok_or("Voice model missing. Open Settings and press Set up voice.")?;
-        let mut c = Command::new(path);
-        c.args(["-m", &m.to_string_lossy(), "-f", &file, "-nt", "-np", "-l", lang]);
-        return run(c);
-    }
-    if let Some(path) = which("whisper") {
-        let dir = std::env::temp_dir();
-        let mut c = Command::new(path);
-        c.args([&file, "--model", "base", "--output_format", "txt", "--output_dir", &dir.to_string_lossy(), "--fp16", "False"]);
-        if lang != "auto" {
-            c.args(["--language", lang]);
-        }
-        run(c)?;
-        let txt = dir.join(format!("{}.txt", wav.file_stem().unwrap_or_default().to_string_lossy()));
-        let t = std::fs::read_to_string(&txt).map_err(|e| e.to_string())?;
-        let _ = std::fs::remove_file(txt);
-        return Ok(t.trim().to_string());
-    }
-    Err("Voice is not set up yet. Open Settings and press Set up voice, or just type.".into())
-}
-
-/// Transcribes 16 kHz mono PCM fully on-device: 30 s chunks, silent chunks never reach the STT tool.
-pub fn transcribe(pcm: &[i16], custom_cmd: &str, model: &str, lang: &str) -> Result<String, String> {
-    let (chunks, _) = split_wav_chunks_skip_silence(pcm, TARGET_SAMPLE_RATE, 30, SILENCE_RMS);
-    let mut parts = Vec::new();
-    for (i, wav) in chunks.iter().enumerate() {
-        let path = std::env::temp_dir().join(format!("brain-{}-{i}.wav", std::process::id()));
-        std::fs::write(&path, wav).map_err(|e| e.to_string())?;
-        let res = transcribe_file(&path, custom_cmd, model, lang);
-        let _ = std::fs::remove_file(&path);
-        let t = res?;
-        if !t.is_empty() {
-            parts.push(t);
+        let Ok(v) = serde_json::from_str::<Value>(&msg) else { continue };
+        match v["type"].as_str().unwrap_or("") {
+            // Each message carries the whole current segment, so the latest one wins until an endpoint.
+            "TranscriptText" | "TranscriptInterim" => {
+                if let Some(t) = v["data"].as_str().filter(|t| !t.is_empty()) {
+                    pending = t.to_string();
+                }
+            }
+            "TranscriptEndpoint" => done.push(std::mem::take(&mut pending)),
+            "TranscriptError" | "error" => {
+                let m = ["description", "message", "error_code"].iter().find_map(|k| v[*k].as_str()).unwrap_or("transcription error");
+                return Err(format!("Claude voice: {m}"));
+            }
+            _ => {}
         }
     }
-    Ok(parts.join(" ").replace("[BLANK_AUDIO]", "").trim().to_string())
+    let _ = ws.close(None);
+    done.push(pending);
+    Ok(done.iter().map(|s| s.trim()).filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" "))
+}
+
+// ---------- public ----------
+
+/// Whether the CLI for this voice service has a saved login on this computer.
+pub fn signed_in(p: &str) -> bool {
+    match p {
+        "droid" => factory_store().is_some(),
+        "claude" => claude_creds().map(|v| v["claudeAiOauth"]["accessToken"].is_string()).unwrap_or(false),
+        "codex" => codex_auth().is_some(),
+        _ => false,
+    }
+}
+
+/// The voice service to use: the one picked in settings, else the agent's own, else any signed-in one.
+pub fn resolve(choice: &str, engine: &str) -> Option<&'static str> {
+    if let Some(p) = PROVIDERS.iter().find(|p| **p == choice) {
+        return Some(p);
+    }
+    PROVIDERS.iter().find(|p| **p == engine && signed_in(p)).or_else(|| PROVIDERS.iter().find(|p| signed_in(p))).copied()
+}
+
+pub fn transcribe(provider: &str, pcm: &[i16]) -> Result<String, String> {
+    if pcm.len() < TARGET_SAMPLE_RATE as usize / 4 || compute_rms(pcm) < SILENCE_RMS {
+        return Ok(String::new());
+    }
+    match provider {
+        "droid" => factory(encode_wav_pcm16(pcm, TARGET_SAMPLE_RATE)),
+        "codex" => codex(encode_wav_pcm16(pcm, TARGET_SAMPLE_RATE)),
+        "claude" => claude(pcm),
+        _ => Err("Sign in to Factory, Claude or Codex to use voice.".into()),
+    }
+    .map(|t| t.trim().to_string())
 }
 
 /// Smart Clean without any model: drops fillers, honours spoken punctuation, fixes casing.
@@ -170,102 +355,6 @@ pub fn smart_clean(raw: &str) -> String {
     s
 }
 
-fn find_named(dir: &Path, names: &[&str], depth: u8) -> Option<PathBuf> {
-    for entry in std::fs::read_dir(dir).ok()?.flatten() {
-        let p = entry.path();
-        if p.is_file() && p.file_name().and_then(|n| n.to_str()).map(|n| names.contains(&n)).unwrap_or(false) {
-            return Some(p);
-        }
-        if p.is_dir() && depth > 0 {
-            if let Some(found) = find_named(&p, names, depth - 1) {
-                return Some(found);
-            }
-        }
-    }
-    None
-}
-
-/// whisper-cli from PATH, or the copy Brain installed into its own config folder.
-pub fn whisper_bin() -> Option<PathBuf> {
-    ["whisper-cli", "whisper-cpp", "whisper.cpp"]
-        .iter()
-        .find_map(|b| which(b))
-        .or_else(|| find_named(&config_dir().join("whisper"), &["whisper-cli", "whisper-cli.exe"], 3))
-}
-
-fn curl(args: &[&str]) -> Result<Vec<u8>, String> {
-    let mut c = Command::new("curl");
-    hide_console(&mut c);
-    let out = c.args(["-fsSL", "--retry", "2"]).args(args).output().map_err(|e| format!("curl: {e}"))?;
-    if !out.status.success() {
-        return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
-    }
-    Ok(out.stdout)
-}
-
-/// Prebuilt whisper.cpp archive for this OS/CPU, as published on GitHub releases.
-fn engine_asset() -> Option<&'static str> {
-    match (std::env::consts::OS, std::env::consts::ARCH) {
-        ("linux", "x86_64") => Some("whisper-bin-ubuntu-x64.tar.gz"),
-        ("linux", "aarch64") => Some("whisper-bin-ubuntu-arm64.tar.gz"),
-        ("windows", "x86_64") => Some("whisper-bin-x64.zip"),
-        ("windows", "aarch64") => Some("whisper-bin-win-cpu-arm64.zip"),
-        _ => None,
-    }
-}
-
-fn install_engine(progress: &dyn Fn(&str)) -> Result<(), String> {
-    let Some(asset) = engine_asset() else {
-        if cfg!(target_os = "macos") {
-            crate::platform::run_in_terminal("brew install whisper-cpp", None)?;
-            return Err("Installing the speech engine with Homebrew in Terminal. Press Set up again when it finishes.".into());
-        }
-        return Err("No prebuilt speech engine for this system. Install whisper.cpp and Brain will find it.".into());
-    };
-    progress("Downloading speech engine…");
-    let json = curl(&["-H", "Accept: application/vnd.github+json", "https://api.github.com/repos/ggml-org/whisper.cpp/releases?per_page=20"])?;
-    let releases: serde_json::Value = serde_json::from_slice(&json).map_err(|e| e.to_string())?;
-    let url = releases
-        .as_array()
-        .into_iter()
-        .flatten()
-        .flat_map(|r| r["assets"].as_array().into_iter().flatten())
-        .find(|a| a["name"] == asset)
-        .and_then(|a| a["browser_download_url"].as_str())
-        .ok_or("Could not find a speech engine download")?
-        .to_string();
-    let dir = config_dir().join("whisper");
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-    let archive = dir.join(asset);
-    curl(&["-o", &archive.to_string_lossy(), &url])?;
-    progress("Unpacking speech engine…");
-    let mut tar = Command::new("tar");
-    hide_console(&mut tar);
-    let ok = tar.arg("-xf").arg(&archive).arg("-C").arg(&dir).status().map(|s| s.success()).unwrap_or(false);
-    let _ = std::fs::remove_file(&archive);
-    if !ok {
-        return Err("Could not unpack the speech engine".into());
-    }
-    whisper_bin().map(|_| ()).ok_or_else(|| "Speech engine unpacked but whisper-cli is missing".into())
-}
-
-/// One-click local voice: fetches whisper.cpp and a ggml model into Brain's config folder.
-pub fn setup(lang: &str, progress: &dyn Fn(&str)) -> Result<String, String> {
-    if find_model("").is_none() {
-        let name = if lang == "en" { "ggml-base.en.bin" } else { "ggml-base.bin" };
-        let dir = config_dir().join("models");
-        std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-        let part = dir.join(format!("{name}.part"));
-        progress("Downloading voice model (142 MB)…");
-        curl(&["-o", &part.to_string_lossy(), &format!("https://huggingface.co/ggerganov/whisper.cpp/resolve/main/{name}")])?;
-        std::fs::rename(&part, dir.join(name)).map_err(|e| e.to_string())?;
-    }
-    if whisper_bin().is_none() {
-        install_engine(progress)?;
-    }
-    Ok(backend("", ""))
-}
 #[cfg(test)]
 mod tests {
     use super::smart_clean;

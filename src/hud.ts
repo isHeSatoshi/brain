@@ -167,7 +167,7 @@ async function startListening() {
   if (mode !== 'idle' && mode !== 'typing') return;
   if (!voiceReady()) {
     openTyping();
-    flash('Voice is not set up yet. Opening settings…', 4500);
+    flash('Sign in to a voice service first. Opening settings…', 4500);
     invoke('open_settings');
     return;
   }
@@ -214,7 +214,7 @@ async function onDictate(pressed: boolean, forceToggle: boolean) {
   }
   if (!pressed || mode !== 'idle') return;
   status = await invoke<Status>('status').catch(() => status);
-  if (!voiceReady()) { flash('Voice is not set up yet. Opening settings…', 4500); invoke('open_settings'); return; }
+  if (!voiceReady()) { flash('Sign in to a voice service first. Opening settings…', 4500); invoke('open_settings'); return; }
   try {
     await invoke('start_recording');
     mode = 'dictating';

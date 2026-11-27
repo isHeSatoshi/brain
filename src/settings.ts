@@ -1,7 +1,7 @@
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import { btn, h, icon } from './ui';
-import { emptyStatus, logo, NAMES, ORDER, voiceReady, type Engine, type Settings, type Status } from './shared';
+import { emptyStatus, logo, NAMES, ORDER, VOICE_NAMES, VOICES, voiceReady, type Engine, type Settings, type Status, type Voice } from './shared';
 
 type Page = 'start' | 'agent' | 'voice' | 'shortcuts' | 'general';
 const PAGES: [Page, string][] = [['start', 'Get started'], ['agent', 'Agent'], ['voice', 'Voice'], ['shortcuts', 'Shortcuts'], ['general', 'General']];
@@ -11,13 +11,12 @@ const INSTALL: Record<Engine, string> = {
   codex: 'npm install -g @openai/codex',
   antigravity: 'Comes with the Antigravity app (antigravity.google)',
 };
+const SIGN_IN: Record<Voice, string> = { droid: 'droid', claude: 'claude', codex: 'codex login' };
 const REPO = 'https://github.com/isHeSatoshi/brain';
 
 let S: Settings;
 let status: Status = emptyStatus();
 let page: Page = 'start';
-let voiceMsg = '';
-let voiceBusy = false;
 let toast = '';
 
 document.documentElement.classList.add('win');
@@ -44,6 +43,8 @@ function change(patch: Partial<Settings>, rerender = true) {
     try {
       const errs = await invoke<string[]>('save_settings', { settings: S });
       if (errs.length) flash(errs.join(' · '), 8000);
+      status = await invoke<Status>('status');
+      if (rerender) render();
     } catch (e) {
       flash(String(e));
     }
@@ -93,31 +94,16 @@ const kbd = (k: string) => h('span', { class: 'kbd' }, ...k.split('+').flatMap((
 const code = (text: string) =>
   h('div', { class: 'code' }, h('code', {}, text), h('button', { class: 'ib sm', title: 'Copy', onclick: () => invoke('copy_text', { text }).then(() => flash('Copied', 1500)) }, icon('copy')));
 
-async function setupVoice() {
-  voiceBusy = true;
-  voiceMsg = 'Starting…';
-  render();
-  try {
-    await invoke<string>('setup_voice');
-    voiceMsg = '';
-    status = await invoke<Status>('status');
-    flash('Voice is ready');
-  } catch (e) {
-    voiceMsg = String(e);
-  }
-  voiceBusy = false;
-  render();
+function voiceCards() {
+  const cur = status.stt as Voice;
+  return h('div', { class: 'engines voices' }, ...VOICES.map((v) =>
+    h('button', { class: `eng${v === cur ? ' on' : ''}${status.voices[v] ? '' : ' off'}`, onclick: () => change({ voice: v }) },
+      logo(v, 26), h('span', { class: 'en' }, VOICE_NAMES[v]), h('span', { class: 'es' }, status.voices[v] ? 'Signed in' : 'Not signed in'))));
 }
 
-function voiceCard() {
-  const ok = voiceReady(status);
-  return h('div', { class: `status ${ok ? 'ok' : ''}` },
-    h('span', { class: 'dot' }),
-    h('div', { class: 'rl' },
-      h('div', { class: 'rt' }, ok ? 'Voice is ready' : 'Voice is not set up'),
-      h('div', { class: 'rd' }, voiceMsg || (ok ? `Runs on this computer · ${status.stt}` : 'Downloads a 142 MB speech model. Nothing you say leaves this computer.'))),
-    ok ? null : h('button', { class: 'btn primary', disabled: voiceBusy, onclick: setupVoice }, voiceBusy ? 'Setting up…' : 'Set up voice'));
-}
+const voiceLine = () => voiceReady(status)
+  ? `Using ${VOICE_NAMES[status.stt as Voice]} speech-to-text with your existing login.`
+  : 'Sign in to Factory, Claude Code or Codex once. Brain uses that login for speech-to-text.';
 
 // ---------- pages ----------
 function startPage() {
@@ -131,8 +117,7 @@ function startPage() {
       step(1, installed.length > 0, 'Pick an agent',
         installed.length ? `Using ${NAMES[S.engine]}. Found: ${installed.map((e) => NAMES[e]).join(', ')}.` : 'Install Factory, Claude Code, Codex or Gemini. Brain uses their command-line tools and your existing login.',
         btn(installed.length ? 'Change' : 'Show me', () => go('agent'))),
-      step(2, voiceReady(status), 'Turn on voice', voiceReady(status) ? 'Speech-to-text runs on this computer.' : 'One click. Downloads a 142 MB model.',
-        voiceReady(status) ? null : h('button', { class: 'btn primary', disabled: voiceBusy, onclick: setupVoice }, voiceBusy ? voiceMsg || 'Setting up…' : 'Set up voice')),
+      step(2, voiceReady(status), 'Turn on voice', voiceLine(), btn(voiceReady(status) ? 'Change' : 'Show me', () => go('voice'))),
       step(3, true, 'Use your shortcuts', h('span', {}, kbd(S.summon_key), ' talk to your agent · ', kbd(S.dictate_key), S.dictate_mode === 'hold' ? ' hold to type with your voice' : ' type with your voice'),
         btn('Change', () => go('shortcuts')))),
     h('div', { class: 'try' }, h('button', { class: 'btn primary big', onclick: () => invoke('summon') }, 'Try it now'),
@@ -158,19 +143,19 @@ function agentPage() {
 }
 
 function voicePage() {
+  const cur = (status.stt === 'none' ? 'droid' : status.stt) as Voice;
   return [
-    h('header', {}, h('h1', {}, 'Voice'), h('p', {}, 'Speech-to-text runs on this computer with Whisper.')),
-    voiceCard(),
+    h('header', {}, h('h1', {}, 'Voice'), h('p', {}, 'Your voice is turned into text by the speech service of an agent you are signed in to. No API keys, nothing to download.')),
+    voiceCards(),
+    voiceReady(status)
+      ? h('p', { class: 'rd after' }, `Your recording is sent to ${VOICE_NAMES[cur]} for transcription. ${cur === 'droid' ? '' : 'This uses the same private service as its own app, so it may change.'}`)
+      : h('div', { class: 'hint' }, h('div', { class: 'rd' }, `To use ${VOICE_NAMES[cur] ?? 'voice'}, run this in a terminal and sign in, then come back:`), code(SIGN_IN[cur] ?? 'droid')),
     group('Dictation',
       row('Dictation key', 'Hold: talk while you hold the key. Toggle: press once to start, again to stop.',
         seg([['hold', 'Hold'], ['toggle', 'Toggle']], S.dictate_mode, (v) => change({ dictate_mode: v }))),
       row('Clean up speech', 'Removes filler words like “um” and fixes punctuation.', toggle(S.smart_clean, (v) => change({ smart_clean: v }))),
       row('Lower other sound while talking', 'Turns music and videos down while Brain listens.', toggle(S.duck, (v) => change({ duck: v }))),
       row('Sounds', 'Short tones when listening starts, stops and a reply arrives.', toggle(S.sounds, (v) => change({ sounds: v })))),
-    group('Advanced',
-      row('Language', 'auto, or a language code like en, de, hi.', field(S.language, 'auto', (v) => change({ language: v || 'auto' }, false))),
-      row('Speech command', 'Use your own speech-to-text. Brain passes {file} and reads the text it prints.', field(S.stt_cmd, 'Built-in', (v) => change({ stt_cmd: v }, false))),
-      row('Voice model file', 'A Whisper ggml-*.bin file. Empty: the one Brain downloaded.', field(S.whisper_model, 'Automatic', (v) => change({ whisper_model: v }, false)))),
   ];
 }
 
@@ -217,10 +202,9 @@ function render() {
   note.textContent = toast;
 }
 
-listen<string>('voice', ({ payload }) => { voiceMsg = payload; render(); });
 listen<Settings>('settings', ({ payload }) => { S = payload; });
 window.addEventListener('focus', async () => {
-  if (voiceBusy || document.querySelector('.key.rec')) return;
+  if (document.querySelector('.key.rec')) return;
   status = await invoke<Status>('status');
   render();
 });
