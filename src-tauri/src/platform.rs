@@ -459,6 +459,7 @@ pub fn hyprland() -> bool {
 /// Hyprland's pointer hit-testing, which would make reply cards and the pill unclickable.
 /// The HUD is not pinned: Hyprland hit-tests pinned windows by their whole box and ignores the input region,
 /// so a pinned HUD would swallow clicks meant for windows behind its transparent area.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub fn hypr_rule(class: &str, width: f64, height: f64, margin: f64) {
     if !hyprland() {
         return;

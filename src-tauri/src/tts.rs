@@ -5,7 +5,9 @@
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
 
-use crate::platform::{hide_console, which};
+use crate::platform::hide_console;
+#[cfg(not(target_os = "windows"))]
+use crate::platform::which;
 
 #[derive(Default, Clone)]
 pub struct Speaker(Arc<Mutex<Option<Child>>>);
