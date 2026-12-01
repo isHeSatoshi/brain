@@ -44,6 +44,8 @@ jobs:
           workspaces: src-tauri
 
       - run: npm ci
+      - run: npm run build
+      - run: cargo test --manifest-path src-tauri/Cargo.toml
 
       - uses: tauri-apps/tauri-action@v0
         env:
@@ -53,9 +55,9 @@ jobs:
           releaseName: Brain ${{ github.ref_name }}
           releaseBody: |
             **Linux (any distro):** `curl -fsSL https://raw.githubusercontent.com/isHeSatoshi/brain/main/install.sh | bash`
-            Or pick the `.deb`, `.rpm` or `.AppImage` below.
+            Or pick the `.deb`, `.rpm`, or `.AppImage` below.
 
-            **macOS:** open the `.dmg` and drag Brain to Applications. The app is not signed yet: right-click Brain → Open the first time.
+            **macOS:** open the `.dmg` and drag Brain to Applications. The app is not notarized yet: right-click Brain → Open the first time.
 
             **Windows:** run the `-setup.exe`. If SmartScreen warns, choose More info → Run anyway.
           releaseDraft: false

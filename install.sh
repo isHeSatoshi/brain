@@ -15,7 +15,7 @@ die() { printf 'Error: %s\n' "$*" >&2; exit 1; }
 if [ "${1:-}" = "--uninstall" ]; then
   "$BIN" quit 2>/dev/null || true
   rm -f "$BIN" "$APPS/brain.desktop" "$ICONS"/*/apps/brain.png "${XDG_CONFIG_HOME:-$HOME/.config}/autostart/brain.desktop"
-  say "Brain removed. Your settings stay in ~/.config/brain."
+  say "Brain removed. Your settings and memory stay in ~/.config/brain."
   exit 0
 fi
 
@@ -76,8 +76,10 @@ if [ -n "${WAYLAND_DISPLAY:-}" ]; then
   command -v grim >/dev/null || missing+=(grim)
 else
   command -v xdotool >/dev/null || missing+=(xdotool)
+  command -v xclip >/dev/null || command -v xsel >/dev/null || missing+=(xclip)
+  command -v scrot >/dev/null || missing+=(scrot)
 fi
-command -v curl >/dev/null || missing+=(curl)
+command -v secret-tool >/dev/null || missing+=(libsecret)
 
 "$BIN" quit 2>/dev/null || true
 sleep 0.5
@@ -86,5 +88,5 @@ nohup "$BIN" >/dev/null 2>&1 &
 say "Brain is installed and running."
 echo "Find it in your app launcher as Brain. Its settings window is open now."
 if [ ${#missing[@]} -gt 0 ]; then
-  echo "For pasting and screenshots, also install: ${missing[*]}"
+  echo "Optional packages for pasting, screenshots, and Factory keyring voice: ${missing[*]}"
 fi

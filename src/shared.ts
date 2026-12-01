@@ -6,11 +6,63 @@ import antigravityLogo from './assets/antigravity.svg';
 
 export type Engine = 'droid' | 'claude' | 'codex' | 'antigravity';
 export interface Settings {
-  engine: Engine; models: Record<string, string>; efforts: Record<string, string>; autonomy: string; voice: string;
-  smart_clean: boolean; duck: boolean; sounds: boolean; summon_key: string; dictate_key: string; dictate_mode: string;
-  default_cwd: string; autostart: boolean;
+  engine: Engine;
+  models: Record<string, string>;
+  efforts: Record<string, string>;
+  autonomy: string;
+  voice: string;
+  smart_clean: boolean;
+  duck: boolean;
+  sounds: boolean;
+  speak_replies: boolean;
+  follow_up: boolean;
+  share_context: boolean;
+  auto_dream: boolean;
+  dream_every: number;
+  tts_voice: string;
+  summon_key: string;
+  dictate_key: string;
+  paste_last_key: string;
+  dictate_mode: string;
+  default_cwd: string;
+  autostart: boolean;
 }
-export interface Status { engines: Record<string, boolean>; voices: Record<string, boolean>; stt: string; platform: string; hyprland: boolean; config: string; version: string }
+export interface DreamState {
+  last_dream_ts: number;
+  turns_since_dream: number;
+  total_dreams: number;
+  last_summary: string;
+  running: boolean;
+  can_revert: boolean;
+}
+export interface Status {
+  engines: Record<string, boolean>;
+  voices: Record<string, boolean>;
+  stt: string;
+  tts: string | null;
+  helpers: Record<string, boolean>;
+  memory_count: number;
+  skills_count: number;
+  has_custom_instructions: boolean;
+  dream: DreamState;
+  platform: string;
+  hyprland: boolean;
+  config: string;
+  version: string;
+}
+export interface Turn {
+  prompt: string;
+  reply: string;
+  steps: string[];
+  ts: number;
+  duration_ms: number;
+  ok: boolean;
+  engine: string;
+}
+export interface Dictation {
+  text: string;
+  ts: number;
+}
 
 export const NAMES: Record<Engine, string> = { droid: 'Factory', claude: 'Claude Code', codex: 'Codex', antigravity: 'Gemini' };
 export const ORDER: Engine[] = ['droid', 'claude', 'codex', 'antigravity'];
@@ -42,4 +94,10 @@ export type Voice = 'droid' | 'claude' | 'codex';
 export const VOICES: Voice[] = ['droid', 'claude', 'codex'];
 export const VOICE_NAMES: Record<Voice, string> = { droid: 'Factory', claude: 'Claude', codex: 'ChatGPT' };
 export const voiceReady = (s: Status) => !!s.voices[s.stt];
-export const emptyStatus = (): Status => ({ engines: {}, voices: {}, stt: 'none', platform: '', hyprland: false, config: '', version: '' });
+export const emptyDream = (): DreamState => ({
+  last_dream_ts: 0, turns_since_dream: 0, total_dreams: 0, last_summary: '', running: false, can_revert: false,
+});
+export const emptyStatus = (): Status => ({
+  engines: {}, voices: {}, stt: 'none', tts: null, helpers: {}, memory_count: 0, skills_count: 0,
+  has_custom_instructions: false, dream: emptyDream(), platform: '', hyprland: false, config: '', version: '',
+});

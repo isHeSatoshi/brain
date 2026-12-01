@@ -1,6 +1,6 @@
 {
   "name": "brain",
-  "version": "0.2.3",
+  "version": "0.3.0",
   "private": true,
   "type": "module",
   "description": "Brain — Ultra-lightweight cross-platform (Linux, macOS, Windows) voice-to-agent HUD for Factory Droid, Claude Code, Codex/OpenAI, and Gemini Antigravity",
@@ -9,6 +9,8 @@
     "build": "tsc --noEmit && vite build",
     "test:rust": "cargo test --manifest-path src-tauri/Cargo.toml",
     "check:rust": "cargo check --manifest-path src-tauri/Cargo.toml",
+    "lint:rust": "cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings",
+    "check": "npm run build && npm run test:rust",
     "tauri": "tauri",
     "tauri:dev": "tauri dev",
     "tauri:build": "tauri build"

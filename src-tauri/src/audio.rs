@@ -1,12 +1,13 @@
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{SampleFormat, Stream};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 
 pub const TARGET_SAMPLE_RATE: u32 = 16_000;
 
 pub struct AudioRecorder {
     samples: Arc<Mutex<Vec<i16>>>,
-    level: Arc<Mutex<f32>>,
+    level: Arc<AtomicU32>,
     stream: Option<Stream>,
 }
 
@@ -17,13 +18,14 @@ impl AudioRecorder {
     pub fn new() -> Self {
         Self {
             samples: Arc::new(Mutex::new(Vec::new())),
-            level: Arc::new(Mutex::new(0.0)),
+            level: Arc::new(AtomicU32::new(0.0f32.to_bits())),
             stream: None,
         }
     }
 
-    pub fn current_level(&self) -> f32 {
-        *self.level.lock().unwrap_or_else(|e| e.into_inner())
+    /// Lock-free handle for UI waveform polling so level checks never block on mic open/close.
+    pub fn level_handle(&self) -> Arc<AtomicU32> {
+        Arc::clone(&self.level)
     }
 
     pub fn start(&mut self) -> Result<(), String> {
@@ -40,15 +42,16 @@ impl AudioRecorder {
 
         let in_rate = supported.sample_rate().0;
         let channels = supported.channels() as usize;
+        if in_rate == 0 || channels == 0 {
+            return Err("Microphone device reported no active input channels. Reconnect or switch audio input.".into());
+        }
         let sample_format = supported.sample_format();
         let config = supported.config();
 
         if let Ok(mut buf) = self.samples.lock() {
             buf.clear();
         }
-        if let Ok(mut lvl) = self.level.lock() {
-            *lvl = 0.0;
-        }
+        self.level.store(0.0f32.to_bits(), Ordering::Relaxed);
 
         let samples_ref = Arc::clone(&self.samples);
         let level_ref = Arc::clone(&self.level);
@@ -106,9 +109,7 @@ impl AudioRecorder {
 
     pub fn stop(&mut self) -> Vec<i16> {
         self.stream.take();
-        if let Ok(mut lvl) = self.level.lock() {
-            *lvl = 0.0;
-        }
+        self.level.store(0.0f32.to_bits(), Ordering::Relaxed);
         let mut buf = self.samples.lock().unwrap_or_else(|e| e.into_inner());
         std::mem::take(&mut *buf)
     }
@@ -120,7 +121,7 @@ fn push_resampled_f32(
     in_rate: u32,
     carry: &mut f64,
     out: &Arc<Mutex<Vec<i16>>>,
-    level: &Arc<Mutex<f32>>,
+    level: &Arc<AtomicU32>,
 ) {
     if channels == 0 || interleaved.is_empty() {
         return;
@@ -148,10 +149,10 @@ fn push_resampled_f32(
 
     if mono_count > 0 {
         let rms = (sum_sq / mono_count as f32).sqrt();
-        if let Ok(mut lvl) = level.lock() {
-            let norm = (rms * 5.5).clamp(0.0, 1.0);
-            *lvl = *lvl * 0.35 + norm * 0.65;
-        }
+        let prev = f32::from_bits(level.load(Ordering::Relaxed));
+        let norm = (rms * 5.5).clamp(0.0, 1.0);
+        let next = prev * 0.35 + norm * 0.65;
+        level.store(next.to_bits(), Ordering::Relaxed);
     }
     if let Ok(mut buf) = out.lock() {
         buf.extend_from_slice(&chunk_out);

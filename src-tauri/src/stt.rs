@@ -230,7 +230,7 @@ fn claude(pcm: &[i16]) -> Result<String, String> {
     })?;
     let bytes: Vec<u8> = pcm.iter().flat_map(|s| s.to_le_bytes()).collect();
     for chunk in bytes.chunks(6400) {
-        ws.send(Message::Binary(chunk.to_vec().into())).map_err(|e| e.to_string())?;
+        ws.send(Message::Binary(chunk.to_vec())).map_err(|e| e.to_string())?;
     }
     ws.send(Message::Text(r#"{"type":"CloseStream"}"#.into())).map_err(|e| e.to_string())?;
     if let MaybeTlsStream::Rustls(s) = ws.get_mut() {
@@ -315,7 +315,15 @@ pub fn smart_clean(raw: &str) -> String {
     ] {
         s = s.replace(from, to).replace(&from.to_uppercase(), to);
     }
-    let fillers = ["um", "umm", "uh", "uhh", "er", "erm", "hmm", "you know", "i mean", "sort of", "kind of like"];
+    // Strip multi-word conversational fillers first (case-insensitive).
+    for phrase in [" kind of like ", " you know ", " i mean ", " sort of "] {
+        loop {
+            let low = s.to_lowercase();
+            let Some(idx) = low.find(phrase) else { break };
+            s.replace_range(idx..idx + phrase.len(), " ");
+        }
+    }
+    let fillers = ["um", "umm", "uh", "uhh", "er", "erm", "hmm"];
     let mut out: Vec<String> = Vec::new();
     for word in s.split(' ') {
         let bare: String = word.to_lowercase().chars().filter(|c| c.is_alphanumeric()).collect();
@@ -364,5 +372,6 @@ mod tests {
         assert_eq!(smart_clean("um so i think the the build is uh broken"), "So I think the build is broken.");
         assert_eq!(smart_clean("hello comma world new line next"), "Hello, world\nNext.");
         assert_eq!(smart_clean("is it done question mark"), "Is it done?");
+        assert_eq!(smart_clean("you know i mean fix the tests"), "Fix the tests.");
     }
 }

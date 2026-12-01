@@ -4,6 +4,8 @@
 <dict>
   <key>NSMicrophoneUsageDescription</key>
   <string>Brain listens while you hold its shortcut so you can talk to your agent or dictate.</string>
+  <key>NSAppleEventsUsageDescription</key>
+  <string>Brain detects your active window, pastes dictations, and opens terminal sessions on request.</string>
   <key>LSUIElement</key>
   <true/>
 </dict>

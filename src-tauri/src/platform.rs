@@ -266,12 +266,12 @@ pub fn capture_screen() -> Result<String, String> {
                 return Ok(path_str);
             }
         }
-        if which("scrot").is_some() {
-            if Command::new("scrot").args(["-u", &path_str]).status().map(|s| s.success()).unwrap_or(false) {
-                return Ok(path_str);
-            }
+        if which("scrot").is_some()
+            && Command::new("scrot").args(["-u", &path_str]).status().map(|s| s.success()).unwrap_or(false)
+        {
+            return Ok(path_str);
         }
-        return Err("No screenshot tool found (install grim on Wayland or scrot on X11)".into());
+        Err("No screenshot tool found (install grim on Wayland or scrot on X11)".into())
     }
 
     #[cfg(target_os = "macos")]
@@ -281,11 +281,11 @@ pub fn capture_screen() -> Result<String, String> {
             .status()
             .map(|s| s.success())
             .unwrap_or(false);
-        return if ok && path.exists() {
+        if ok && path.exists() {
             Ok(path_str)
         } else {
             Err("screencapture failed (check macOS Screen Recording permission)".into())
-        };
+        }
     }
 
     #[cfg(target_os = "windows")]
@@ -307,11 +307,11 @@ pub fn capture_screen() -> Result<String, String> {
             .status()
             .map(|s| s.success())
             .unwrap_or(false);
-        return if ok && path.exists() {
+        if ok && path.exists() {
             Ok(path_str)
         } else {
             Err("Windows screen capture failed".into())
-        };
+        }
     }
 }
 
@@ -328,21 +328,21 @@ pub fn copy_to_clipboard(text: &str) -> Result<(), String> {
         } else {
             return Err("No clipboard tool found (install wl-copy or xclip)".into());
         };
-        return pipe_stdin(bin, args, text);
+        pipe_stdin(bin, args, text)
     }
 
     #[cfg(target_os = "macos")]
     {
-        return pipe_stdin("pbcopy", &[], text);
+        pipe_stdin("pbcopy", &[], text)
     }
 
     #[cfg(target_os = "windows")]
     {
-        return pipe_stdin(
+        pipe_stdin(
             "powershell",
             &["-NoProfile", "-NonInteractive", "-Command", "Set-Clipboard -Value ([Console]::In.ReadToEnd())"],
             text,
-        );
+        )
     }
 }
 
@@ -449,13 +449,14 @@ pub fn duck_audio(duck: bool) {
     }
 }
 
-fn hyprland() -> bool {
+pub fn hyprland() -> bool {
     cfg!(target_os = "linux") && std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE").is_some()
 }
 
 /// Registers runtime window rules so the HUD maps floating and borderless, and follows the active workspace.
 /// The settings window tiles like any other app so the user can move and resize it with their usual keys.
-/// The HUD maps with no_focus so it never takes keyboard focus on its own (see hypr_focusable).
+/// Don't take focus when the HUD opens or on hover. `no_focus` also removes the HUD from
+/// Hyprland's pointer hit-testing, which would make reply cards and the pill unclickable.
 /// The HUD is not pinned: Hyprland hit-tests pinned windows by their whole box and ignores the input region,
 /// so a pinned HUD would swallow clicks meant for windows behind its transparent area.
 pub fn hypr_rule(class: &str, width: f64, height: f64, margin: f64) {
@@ -465,7 +466,8 @@ pub fn hypr_rule(class: &str, width: f64, height: f64, margin: f64) {
     let (w, h, m) = (width as i64, height as i64, margin as i64);
     let lua = format!(
         "hl.window_rule({{ name = 'brain-hud', match = {{ class = '^({class})$', title = '^(Brain)$' }}, float = true, \
-         size = {{ {w}, {h} }}, move = {{ '(monitor_w - window_w) * 0.5', 'monitor_h - window_h - {m}' }}, no_focus = true, \
+         size = {{ {w}, {h} }}, move = {{ '(monitor_w - window_w) * 0.5', 'monitor_h - window_h - {m}' }}, \
+         no_focus = false, no_initial_focus = true, no_follow_mouse = true, suppress_event = 'activate activatefocus', \
          border_size = 0, no_shadow = true, no_blur = true, decorate = false, no_anim = true }}); \
          hl.window_rule({{ name = 'brain-settings', match = {{ class = '^({class})$', title = '^(Brain settings)$' }}, float = false }}); \
          if not BRAIN_FOLLOW then function BRAIN_FOLLOW() hl.dispatch(hl.dsp.window.move({{ window = 'title:^(Brain)$', \
@@ -475,7 +477,7 @@ pub fn hypr_rule(class: &str, width: f64, height: f64, margin: f64) {
         return;
     }
     let hud = format!("class:^({class})$,title:^(Brain)$");
-    for rule in ["float", "pin", "nofocus", "noborder", "noshadow", "noblur", "noanim"] {
+    for rule in ["float", "pin", "noinitialfocus", "noborder", "noshadow", "noblur", "noanim"] {
         let _ = run_capture("hyprctl", &["keyword", "windowrulev2", &format!("{rule}, {hud}")]);
     }
 }
@@ -509,8 +511,8 @@ pub fn hypr_float(title: &str) {
     });
 }
 
-/// Moves the HUD bottom-center of the focused Hyprland monitor. Returns false when not on Hyprland.
-pub fn hypr_move(title: &str, width: f64, height: f64, margin: f64) -> bool {
+/// Fits and positions the HUD on Hyprland. Only the compositor can reliably resize it on Wayland.
+pub fn hypr_place(title: &str, width: f64, height: f64, margin: f64, resize: bool) -> bool {
     if !hyprland() {
         return false;
     }
@@ -524,36 +526,26 @@ pub fn hypr_move(title: &str, width: f64, height: f64, margin: f64) -> bool {
     let y = my + mh - height - margin;
     let sel = format!("title:^({title})$");
     let (x, y) = (x as i64, y as i64);
-    let lua = [
-        format!("hl.dsp.window.move({{ window = '{sel}', workspace = hl.get_active_workspace(), follow = false }})"),
-        format!("hl.dsp.window.move({{ window = '{sel}', x = {x}, y = {y} }})"),
-    ];
-    hypr_dispatch(&lua, &format!("dispatch movewindowpixel exact {x} {y},{sel}"))
+    let mut lua = Vec::new();
+    let mut legacy = String::new();
+    if resize {
+        let (w, h) = (width as i64, height as i64);
+        lua.push(format!("hl.dsp.window.resize({{ window = '{sel}', x = {w}, y = {h} }})"));
+        legacy.push_str(&format!("dispatch resizewindowpixel exact {w} {h},{sel}; "));
+    } else {
+        lua.push(format!("hl.dsp.window.move({{ window = '{sel}', workspace = hl.get_active_workspace(), follow = false }})"));
+    }
+    lua.push(format!("hl.dsp.window.move({{ window = '{sel}', x = {x}, y = {y} }})"));
+    legacy.push_str(&format!("dispatch movewindowpixel exact {x} {y},{sel}"));
+    hypr_dispatch(&lua, &legacy)
 }
 
 /// Hyprland ignores client focus requests by default, so summon focuses through the compositor.
 pub fn hypr_focus(title: &str) {
     if hyprland() {
         let sel = format!("title:^({title})$");
-        hypr_dispatch(
-            &[no_focus_prop(&sel, false), format!("hl.dsp.focus({{ window = '{sel}' }})")],
-            &format!("dispatch setprop {sel} nofocus 0; dispatch focuswindow {sel}"),
-        );
+        hypr_dispatch(&[format!("hl.dsp.focus({{ window = '{sel}' }})")], &format!("dispatch focuswindow {sel}"));
     }
-}
-
-/// Lets a window take keyboard focus or not. The idle HUD sits over other apps, and Hyprland would
-/// otherwise focus it when it maps or follows the user to a new workspace, so Ctrl+C and typing
-/// meant for the app underneath would land in Brain.
-pub fn hypr_focusable(title: &str, on: bool) {
-    if hyprland() {
-        let sel = format!("title:^({title})$");
-        hypr_dispatch(&[no_focus_prop(&sel, !on)], &format!("dispatch setprop {sel} nofocus {}", u8::from(!on)));
-    }
-}
-
-fn no_focus_prop(sel: &str, no_focus: bool) -> String {
-    format!("hl.dsp.window.set_prop({{ window = '{sel}', prop = 'no_focus', value = '{no_focus}' }})")
 }
 
 /// Hyprland 0.55+ takes Lua dispatchers via `hyprctl eval`; older versions take `--batch` commands.
@@ -568,11 +560,15 @@ fn hypr_dispatch(lua: &[String], legacy: &str) -> bool {
 }
 
 pub fn open_in_terminal(engine: &str, session_id: &str, cwd: Option<&str>) -> Result<(), String> {
+    #[cfg(not(target_os = "windows"))]
+    let sid = shell_quote(session_id);
+    #[cfg(target_os = "windows")]
+    let sid = format!("\"{}\"", session_id.replace('"', ""));
     let resume_cmd = match engine {
-        "claude" => format!("claude -r {session_id}"),
-        "codex" => format!("codex resume {session_id}"),
-        "antigravity" => format!("antigravity -r {session_id}"),
-        _ => format!("droid -r {session_id}"),
+        "claude" => format!("claude -r {sid}"),
+        "codex" => format!("codex resume {sid}"),
+        "antigravity" => format!("antigravity -r {sid}"),
+        _ => format!("droid -r {sid}"),
     };
     run_in_terminal(&resume_cmd, cwd)
 }
@@ -828,4 +824,48 @@ pub fn hypr_bind(binds: &[(&str, &str, Option<&str>)]) -> Option<Vec<String>> {
         }
     }
     Some(errors)
+}
+
+/// Reports availability of optional OS helper binaries (paste, clipboard, screenshots, keyring).
+pub fn platform_helpers() -> std::collections::HashMap<String, bool> {
+    let mut m = std::collections::HashMap::new();
+    #[cfg(target_os = "linux")]
+    {
+        let wayland = std::env::var_os("WAYLAND_DISPLAY").is_some();
+        m.insert("paste".into(), if wayland { which("wtype").is_some() || which("ydotool").is_some() } else { which("xdotool").is_some() });
+        m.insert("clipboard".into(), if wayland { which("wl-copy").is_some() || which("xclip").is_some() } else { which("xclip").is_some() || which("xsel").is_some() });
+        m.insert("screenshot".into(), which("grim").is_some() || which("scrot").is_some());
+        m.insert("keyring".into(), which("secret-tool").is_some());
+        m.insert("duck".into(), which("wpctl").is_some());
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        for k in ["paste", "clipboard", "screenshot", "keyring", "duck"] {
+            m.insert(k.into(), true);
+        }
+    }
+    m
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_hypr_combos() {
+        let (combo, mask, key) = hypr_combo("Ctrl+Shift+Space").unwrap();
+        assert_eq!(combo, "CTRL + SHIFT + SPACE");
+        assert_eq!(mask, CTRL | SHIFT);
+        assert_eq!(key, "SPACE");
+        let (combo2, _, key2) = hypr_combo("Alt+Super+Enter").unwrap();
+        assert_eq!(combo2, "SUPER + ALT + RETURN");
+        assert_eq!(key2, "RETURN");
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn quotes_shell_arguments_safely() {
+        assert_eq!(shell_quote("abc"), "'abc'");
+        assert_eq!(shell_quote("a'b; rm -rf /"), "'a'\\''b; rm -rf /'");
+    }
 }

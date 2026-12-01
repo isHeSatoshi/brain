@@ -1,15 +1,18 @@
 mod audio;
+mod dream;
 mod engines;
+mod memory;
 mod platform;
 mod rewind;
 mod stt;
+mod tts;
 
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::Mutex;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tauri::menu::{Menu, MenuItem};
 use tauri::tray::TrayIconBuilder;
 use tauri::{AppHandle, Emitter, LogicalSize, Manager, PhysicalPosition, State};
@@ -30,8 +33,15 @@ pub struct Settings {
     pub smart_clean: bool,
     pub duck: bool,
     pub sounds: bool,
+    pub speak_replies: bool,
+    pub follow_up: bool,
+    pub share_context: bool,
+    pub auto_dream: bool,
+    pub dream_every: u32,
+    pub tts_voice: String,
     pub summon_key: String,
     pub dictate_key: String,
+    pub paste_last_key: String,
     pub dictate_mode: String,
     pub default_cwd: String,
     pub autostart: bool,
@@ -48,8 +58,15 @@ impl Default for Settings {
             smart_clean: true,
             duck: true,
             sounds: true,
+            speak_replies: false,
+            follow_up: false,
+            share_context: true,
+            auto_dream: true,
+            dream_every: 5,
+            tts_voice: String::new(),
             summon_key: if cfg!(target_os = "macos") { "Cmd+J" } else { "Ctrl+Shift+Space" }.into(),
             dictate_key: if cfg!(target_os = "macos") { "Alt+Cmd+J" } else { "Ctrl+Alt+D" }.into(),
+            paste_last_key: if cfg!(target_os = "macos") { "Alt+Shift+V" } else { "Ctrl+Alt+V" }.into(),
             dictate_mode: "hold".into(),
             default_cwd: String::new(),
             autostart: false,
@@ -66,20 +83,29 @@ pub struct Thread {
     pub last: String,
     pub ts: u64,
     pub ok: bool,
+    #[serde(default)]
+    pub turns: u32,
 }
 
 struct Brain {
     rec: Mutex<AudioRecorder>,
+    level: Arc<AtomicU32>,
+    speaker: tts::Speaker,
     runs: Runs,
     next: AtomicU64,
     snaps: Mutex<HashMap<u64, rewind::Snapshot>>,
     settings: Mutex<Settings>,
     keys: Mutex<Vec<(u32, &'static str)>>,
     ducked: AtomicBool,
+    dreaming: AtomicBool,
     window: Mutex<ActiveWindow>,
 }
 
 static THREADS_LOCK: Mutex<()> = Mutex::new(());
+#[cfg(target_os = "linux")]
+static HYPR_RESIZE_SEQ: AtomicU64 = AtomicU64::new(0);
+#[cfg(target_os = "linux")]
+static HYPR_RESIZE_LOCK: Mutex<()> = Mutex::new(());
 
 fn now() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
@@ -111,12 +137,25 @@ fn upsert_thread(mut t: Thread) {
         if !old.title.is_empty() {
             t.title = old.title;
         }
+        t.turns = old.turns.saturating_add(1);
+    } else {
+        t.turns = 1;
     }
     all.insert(0, t);
     all.truncate(60);
     if let Ok(s) = serde_json::to_string(&all) {
-        let _ = std::fs::write(file("threads.json"), s);
+        let _ = memory::write_atomic(&file("threads.json"), &s);
     }
+}
+
+fn remove_thread(session: &str) {
+    let _g = THREADS_LOCK.lock();
+    let mut all = load_threads();
+    all.retain(|x| x.session != session);
+    if let Ok(s) = serde_json::to_string(&all) {
+        let _ = memory::write_atomic(&file("threads.json"), &s);
+    }
+    memory::delete_turns(session);
 }
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -130,8 +169,8 @@ fn get_settings(st: State<Brain>) -> Settings {
 
 #[tauri::command]
 fn save_settings(app: AppHandle, st: State<Brain>, settings: Settings) -> Result<Vec<String>, String> {
-    std::fs::write(file("settings.json"), serde_json::to_string_pretty(&settings).map_err(|e| e.to_string())?)
-        .map_err(|e| e.to_string())?;
+    let json = serde_json::to_string_pretty(&settings).map_err(|e| e.to_string())?;
+    memory::write_atomic(&file("settings.json"), &json)?;
     let prev = std::mem::replace(&mut *lock(&st.settings), settings.clone());
     let mut errors = Vec::new();
     if prev.autostart != settings.autostart {
@@ -139,8 +178,15 @@ fn save_settings(app: AppHandle, st: State<Brain>, settings: Settings) -> Result
             errors.push(format!("Launch at login: {e}"));
         }
     }
-    if prev.summon_key != settings.summon_key || prev.dictate_key != settings.dictate_key || prev.dictate_mode != settings.dictate_mode {
+    if prev.summon_key != settings.summon_key
+        || prev.dictate_key != settings.dictate_key
+        || prev.paste_last_key != settings.paste_last_key
+        || prev.dictate_mode != settings.dictate_mode
+    {
         errors.extend(apply_shortcuts(&app, &settings));
+    }
+    if !settings.speak_replies {
+        st.speaker.stop();
     }
     let _ = app.emit("settings", &settings);
     Ok(errors)
@@ -149,7 +195,6 @@ fn save_settings(app: AppHandle, st: State<Brain>, settings: Settings) -> Result
 #[tauri::command]
 fn refocus(st: State<Brain>) {
     let pid = lock(&st.window).pid;
-    platform::hypr_focusable("Brain", false);
     platform::refocus(pid);
 }
 
@@ -162,11 +207,23 @@ fn focus_hud(app: AppHandle) {
     platform::hypr_focus("Brain");
 }
 
+/// Surfaces the HUD on the active workspace without taking keyboard focus (e.g. when a background run finishes).
+#[tauri::command]
+fn show_hud_passive(app: AppHandle) {
+    show_hud(&app, false);
+}
+
 #[derive(Serialize)]
 struct Status {
     engines: HashMap<String, bool>,
     voices: HashMap<String, bool>,
     stt: String,
+    tts: Option<String>,
+    helpers: HashMap<String, bool>,
+    memory_count: usize,
+    skills_count: usize,
+    has_custom_instructions: bool,
+    dream: dream::DreamState,
     platform: String,
     hyprland: bool,
     config: String,
@@ -176,12 +233,20 @@ struct Status {
 #[tauri::command]
 fn status(app: AppHandle, st: State<Brain>) -> Status {
     let s = lock(&st.settings).clone();
+    let mut dream_state = dream::load_state();
+    dream_state.running = st.dreaming.load(Ordering::SeqCst);
     Status {
         engines: ENGINES.iter().map(|e| (e.to_string(), platform::which(e).is_some())).collect(),
         voices: stt::PROVIDERS.iter().map(|p| (p.to_string(), stt::signed_in(p))).collect(),
         stt: stt::resolve(&s.voice, &s.engine).unwrap_or("none").into(),
+        tts: tts::available_backend().map(String::from),
+        helpers: platform::platform_helpers(),
+        memory_count: memory::memory_line_count(),
+        skills_count: memory::skills_count(),
+        has_custom_instructions: memory::has_custom_instructions(),
+        dream: dream_state,
         platform: std::env::consts::OS.into(),
-        hyprland: std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE").is_some(),
+        hyprland: platform::hyprland(),
         config: config_dir().to_string_lossy().into(),
         version: app.package_info().version.to_string(),
     }
@@ -189,6 +254,7 @@ fn status(app: AppHandle, st: State<Brain>) -> Status {
 
 #[tauri::command]
 fn start_recording(st: State<Brain>) -> Result<(), String> {
+    st.speaker.stop();
     lock(&st.rec).start()?;
     if lock(&st.settings).duck && !st.ducked.swap(true, Ordering::SeqCst) {
         std::thread::spawn(|| platform::duck_audio(true));
@@ -204,7 +270,7 @@ fn unduck(st: &Brain) {
 
 #[tauri::command]
 fn level(st: State<Brain>) -> f32 {
-    lock(&st.rec).current_level()
+    f32::from_bits(st.level.load(Ordering::Relaxed))
 }
 
 #[tauri::command]
@@ -227,6 +293,7 @@ async fn stop_recording(st: State<'_, Brain>, clean: bool) -> Result<String, Str
 
 #[tauri::command]
 fn run_agent(app: AppHandle, st: State<Brain>, mut opts: RunOpts) -> Result<u64, String> {
+    st.speaker.stop();
     let run = st.next.fetch_add(1, Ordering::SeqCst) + 1;
     let s = lock(&st.settings).clone();
     if opts.engine.is_empty() {
@@ -244,7 +311,8 @@ fn run_agent(app: AppHandle, st: State<Brain>, mut opts: RunOpts) -> Result<u64,
     if opts.cwd.as_deref().map(str::is_empty).unwrap_or(true) {
         opts.cwd = Some(if s.default_cwd.is_empty() { platform::home_dir().to_string_lossy().into() } else { s.default_cwd.clone() });
     }
-    if !opts.spec && matches!(opts.autonomy.as_str(), "low" | "medium" | "high") {
+    let can_modify = !opts.spec && matches!(opts.autonomy.as_str(), "low" | "medium" | "high");
+    if can_modify {
         if let Some(snap) = opts.cwd.as_deref().and_then(rewind::take) {
             let mut snaps = lock(&st.snaps);
             snaps.insert(run, snap);
@@ -252,27 +320,174 @@ fn run_agent(app: AppHandle, st: State<Brain>, mut opts: RunOpts) -> Result<u64,
             oldest.iter().for_each(|k| { snaps.remove(k); });
         }
     }
+    let active_win = lock(&st.window).clone();
+    if opts.system_prompt.is_none() {
+        opts.system_prompt = Some(memory::compose_system_prompt(
+            Some(&active_win),
+            opts.cwd.as_deref(),
+            s.share_context,
+            can_modify,
+            s.speak_replies,
+        ));
+    }
+
+    let prompt_copy = opts.prompt.clone();
     let title: String = opts.prompt.lines().next().unwrap_or("").chars().take(80).collect();
     let (engine, cwd) = (opts.engine.clone(), opts.cwd.clone());
     let app2 = app.clone();
+    let started = Instant::now();
+    let steps = Arc::new(Mutex::new(Vec::<String>::new()));
+
     engines::spawn(&st.runs, run, opts, move |e| {
+        if e.kind == "tool" {
+            if let Some(ref step) = e.text {
+                if let Ok(mut list) = steps.lock() {
+                    if list.len() < 120 {
+                        list.push(step.clone());
+                    }
+                }
+            }
+        }
         if matches!(e.kind.as_str(), "done" | "error") {
             if let Some(session) = e.session.clone() {
+                let reply = e.text.clone().unwrap_or_default();
+                let recorded_steps = steps.lock().map(|l| l.clone()).unwrap_or_default();
+                memory::append_turn(
+                    &session,
+                    memory::Turn {
+                        prompt: prompt_copy.clone(),
+                        reply: reply.clone(),
+                        steps: recorded_steps,
+                        ts: now(),
+                        duration_ms: started.elapsed().as_millis() as u64,
+                        ok: e.kind == "done",
+                        engine: engine.clone(),
+                    },
+                );
                 upsert_thread(Thread {
                     session,
                     engine: engine.clone(),
                     title: title.clone(),
                     cwd: cwd.clone(),
-                    last: e.text.clone().unwrap_or_default().chars().take(160).collect(),
+                    last: reply.chars().take(160).collect(),
                     ts: now(),
                     ok: e.kind == "done",
+                    turns: 1,
                 });
                 let _ = app2.emit("threads", ());
+            }
+            if e.kind == "done" {
+                let mut ds = dream::load_state();
+                ds.turns_since_dream = ds.turns_since_dream.saturating_add(1);
+                dream::save_state(&ds);
+                let app_dream = app2.clone();
+                std::thread::spawn(move || {
+                    std::thread::sleep(Duration::from_millis(1500));
+                    let st = app_dream.state::<Brain>();
+                    let s = lock(&st.settings).clone();
+                    let mut cur = dream::load_state();
+                    cur.running = st.dreaming.load(Ordering::SeqCst);
+                    if st.runs.active().is_empty() && dream::should_auto_dream(&cur, now(), s.auto_dream, s.dream_every) {
+                        let _ = spawn_dream(app_dream, false);
+                    }
+                });
             }
         }
         let _ = app2.emit("agent", &e);
     })?;
     Ok(run)
+}
+
+/// Runs a strict read-only background Dream consolidation pass over recent turns & dictations.
+fn spawn_dream(app: AppHandle, force: bool) -> Result<bool, String> {
+    let st = app.state::<Brain>();
+    if st.dreaming.swap(true, Ordering::SeqCst) {
+        return if force { Err("Brain is already dreaming.".into()) } else { Ok(false) };
+    }
+    let s = lock(&st.settings).clone();
+    let engine = if platform::which(&s.engine).is_some() {
+        s.engine.clone()
+    } else if let Some(found) = ENGINES.iter().find(|e| platform::which(e).is_some()) {
+        (*found).to_string()
+    } else {
+        st.dreaming.store(false, Ordering::SeqCst);
+        return Err("No installed agent CLI found for Dream consolidation.".into());
+    };
+    let state = dream::load_state();
+    let session_ids: Vec<String> = load_threads().into_iter().map(|t| t.session).collect();
+    let since = if force { 0 } else { state.last_dream_ts };
+    let turns = dream::collect_recent_turns(&session_ids, since, 20);
+    let dictations = memory::load_dictations();
+    if turns.is_empty() && dictations.is_empty() {
+        st.dreaming.store(false, Ordering::SeqCst);
+        return if force {
+            Err("Have a few conversations with Brain first so it has habits to learn from.".into())
+        } else {
+            Ok(false)
+        };
+    }
+    let prompt = dream::build_dream_prompt(
+        &memory::read_memory(),
+        &memory::read_skills(),
+        &turns,
+        &dictations,
+        &dream::format_utc_date(now()),
+    );
+    let mut running_state = state;
+    running_state.running = true;
+    let _ = app.emit("dream", &running_state);
+
+    let run = st.next.fetch_add(1, Ordering::SeqCst) + 1;
+    let opts = RunOpts {
+        engine: engine.clone(),
+        prompt,
+        model: s.models.get(&engine).cloned().unwrap_or_default(),
+        effort: String::new(),
+        autonomy: "read".into(),
+        spec: false,
+        session: None,
+        fork: false,
+        cwd: Some(config_dir().to_string_lossy().into()),
+        files: Vec::new(),
+        system_prompt: Some(
+            "You are running Brain's Dream consolidation pass. Do NOT call any tools, do NOT run shell commands, and do NOT modify files. Reply with ONLY a single valid JSON object containing string fields \"memory\", \"skills\", and \"diary\".".into(),
+        ),
+    };
+    let turns_reviewed = turns.len();
+    let app2 = app.clone();
+    let res = engines::spawn(&st.runs, run, opts, move |e| {
+        if !matches!(e.kind.as_str(), "done" | "error") {
+            return;
+        }
+        let st2 = app2.state::<Brain>();
+        if e.kind == "done" {
+            let raw = e.text.unwrap_or_default();
+            match dream::parse_dream_output(&raw).and_then(|out| dream::apply_dream(&out, now(), turns_reviewed)) {
+                Ok(updated) => {
+                    st2.dreaming.store(false, Ordering::SeqCst);
+                    let _ = app2.emit("dream", &updated);
+                    return;
+                }
+                Err(err) => {
+                    eprintln!("[brain] dream parse/apply failed: {err}");
+                }
+            }
+        } else if let Some(err) = e.text {
+            eprintln!("[brain] dream failed: {err}");
+        }
+        st2.dreaming.store(false, Ordering::SeqCst);
+        let mut cur = dream::load_state();
+        cur.running = false;
+        let _ = app2.emit("dream", &cur);
+    });
+    if let Err(err) = res {
+        st.dreaming.store(false, Ordering::SeqCst);
+        let mut cur = dream::load_state();
+        cur.running = false;
+        let _ = app.emit("dream", &cur);
+        return Err(err);
+    }
+    Ok(true)
 }
 
 #[tauri::command]
@@ -299,6 +514,164 @@ fn rewind(st: State<Brain>, run: u64) -> Result<rewind::Preview, String> {
 #[tauri::command]
 fn list_threads() -> Vec<Thread> {
     load_threads()
+}
+
+#[tauri::command]
+fn get_thread_history(session: String) -> Vec<memory::Turn> {
+    memory::load_turns(&session)
+}
+
+#[tauri::command]
+fn delete_thread(app: AppHandle, session: String) {
+    remove_thread(&session);
+    let _ = app.emit("threads", ());
+}
+
+#[tauri::command]
+fn get_memory() -> String {
+    memory::read_memory()
+}
+
+#[tauri::command]
+fn save_memory(text: String) -> Result<(), String> {
+    memory::write_memory(&text)
+}
+
+#[tauri::command]
+fn get_instructions() -> String {
+    memory::read_instructions()
+}
+
+#[tauri::command]
+fn save_instructions(text: String) -> Result<(), String> {
+    memory::write_instructions(&text)
+}
+
+#[tauri::command]
+fn reset_instructions() -> String {
+    memory::reset_instructions()
+}
+
+#[tauri::command]
+fn get_skills() -> String {
+    memory::read_skills()
+}
+
+#[tauri::command]
+fn save_skills(text: String) -> Result<(), String> {
+    memory::write_skills(&text)
+}
+
+#[tauri::command]
+fn get_dream_state(st: State<Brain>) -> dream::DreamState {
+    let mut s = dream::load_state();
+    s.running = st.dreaming.load(Ordering::SeqCst);
+    s
+}
+
+#[tauri::command]
+fn get_dream_diary() -> String {
+    dream::read_diary()
+}
+
+#[tauri::command]
+fn run_dream(app: AppHandle) -> Result<bool, String> {
+    spawn_dream(app, true)
+}
+
+#[tauri::command]
+fn revert_dream(app: AppHandle) -> Result<dream::DreamState, String> {
+    let st = dream::revert_last_dream(now())?;
+    let _ = app.emit("dream", &st);
+    Ok(st)
+}
+
+#[tauri::command]
+fn speak_text(st: State<Brain>, text: String) -> Result<bool, String> {
+    let voice = lock(&st.settings).tts_voice.clone();
+    st.speaker.speak(&text, &voice)
+}
+
+#[tauri::command]
+fn stop_speaking(st: State<Brain>) {
+    st.speaker.stop();
+}
+
+#[tauri::command]
+fn list_dictations() -> Vec<memory::Dictation> {
+    memory::load_dictations()
+}
+
+#[tauri::command]
+fn save_dictation(text: String) {
+    memory::push_dictation(text, now());
+}
+
+#[tauri::command]
+async fn paste_last_dictation(st: State<'_, Brain>) -> Result<String, String> {
+    let last = memory::load_dictations()
+        .into_iter()
+        .next()
+        .ok_or_else(|| "No previous dictation yet.".to_string())?;
+    let pid = lock(&st.window).pid;
+    let text = last.text.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        platform::refocus(pid);
+        std::thread::sleep(Duration::from_millis(120));
+        platform::paste_into_active_app(&text)
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+    Ok(last.text)
+}
+
+#[derive(Serialize)]
+struct UpdateInfo {
+    current: String,
+    latest: String,
+    available: bool,
+    url: String,
+}
+
+fn is_newer_version(current: &str, latest: &str) -> bool {
+    let parse = |v: &str| -> Vec<u64> {
+        v.trim().trim_start_matches('v').split('.').map(|p| p.parse().unwrap_or(0)).collect()
+    };
+    let (a, b) = (parse(current), parse(latest));
+    for i in 0..a.len().max(b.len()) {
+        let (x, y) = (a.get(i).copied().unwrap_or(0), b.get(i).copied().unwrap_or(0));
+        if y > x {
+            return true;
+        }
+        if y < x {
+            return false;
+        }
+    }
+    false
+}
+
+#[tauri::command]
+async fn check_update(app: AppHandle) -> Result<UpdateInfo, String> {
+    let current = app.package_info().version.to_string();
+    tauri::async_runtime::spawn_blocking(move || {
+        let resp = ureq::get("https://api.github.com/repos/isHeSatoshi/brain/releases/latest")
+            .timeout(Duration::from_secs(10))
+            .set("User-Agent", concat!("brain/", env!("CARGO_PKG_VERSION")))
+            .set("Accept", "application/vnd.github+json")
+            .call()
+            .map_err(|e| format!("Could not check for updates: {e}"))?;
+        let v: serde_json::Value = resp.into_json().map_err(|e| e.to_string())?;
+        let tag = v["tag_name"].as_str().unwrap_or(&current).trim_start_matches('v').to_string();
+        let url = v["html_url"].as_str().unwrap_or("https://github.com/isHeSatoshi/brain/releases").to_string();
+        Ok(UpdateInfo {
+            available: is_newer_version(&current, &tag),
+            current,
+            latest: tag,
+            url,
+        })
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -346,14 +719,16 @@ fn open_path(path: String) -> Result<(), String> {
     platform::open_url(&path)
 }
 
-/// Fixed window size on Linux. WebKitGTK stops repainting reliably after resizes on several
-/// Wayland compositors and drivers, so the window never resizes and only the content takes input.
+/// Keep a fixed canvas on Linux compositors that honor the GTK input region. This avoids
+/// WebKitGTK repaint problems seen after window resizes on some Wayland drivers.
 #[cfg(target_os = "linux")]
 const CANVAS: (f64, f64) = (600.0, 660.0);
+#[cfg(target_os = "linux")]
+const IDLE_HUD: (f64, f64) = (58.0, 24.0);
 const MARGIN: f64 = 26.0;
 
 fn place_bottom_center(w: &tauri::WebviewWindow, width: f64, height: f64) {
-    if platform::hypr_move("Brain", width, height, MARGIN) {
+    if platform::hypr_place("Brain", width, height, MARGIN, false) {
         return;
     }
     if let Ok(Some(m)) = w.current_monitor().or_else(|_| w.primary_monitor()) {
@@ -372,13 +747,26 @@ fn resize_hud(app: AppHandle, width: f64, height: f64, rects: Vec<[f64; 4]>) -> 
     let w = app.get_webview_window("main").ok_or("no window")?;
     #[cfg(target_os = "linux")]
     {
-        let _ = (width, height);
+        let width = width.max(IDLE_HUD.0);
+        let height = height.max(IDLE_HUD.1);
+        if platform::hyprland() {
+            // Run compositor placement off the GTK main thread; serialize & skip superseded sizes.
+            let seq = HYPR_RESIZE_SEQ.fetch_add(1, Ordering::SeqCst) + 1;
+            std::thread::spawn(move || {
+                let _guard = lock(&HYPR_RESIZE_LOCK);
+                if HYPR_RESIZE_SEQ.load(Ordering::SeqCst) == seq {
+                    platform::hypr_place("Brain", width, height, MARGIN, true);
+                }
+            });
+        }
         let w2 = w.clone();
         w.run_on_main_thread(move || set_input_region(&w2, &rects)).map_err(|e| e.to_string())
     }
     #[cfg(not(target_os = "linux"))]
     {
         let _ = rects;
+        let width = width.max(58.0);
+        let height = height.max(24.0);
         w.set_size(LogicalSize::new(width, height)).map_err(|e| e.to_string())?;
         place_bottom_center(&w, width, height);
         Ok(())
@@ -397,9 +785,9 @@ fn set_input_region(w: &tauri::WebviewWindow, rects: &[[f64; 4]]) {
     }
 }
 
-
 #[tauri::command]
-fn quit(app: AppHandle) {
+fn quit(app: AppHandle, st: State<Brain>) {
+    st.speaker.stop();
     app.exit(0);
 }
 
@@ -413,6 +801,12 @@ fn summon(app: AppHandle) {
     trigger(&app, "summon", true);
 }
 
+#[tauri::command]
+fn run_example(app: AppHandle, prompt: String) {
+    show_hud(&app, false);
+    let _ = app.emit("trigger", serde_json::json!({ "name": "example", "pressed": true, "prompt": prompt }));
+}
+
 /// A normal desktop window, separate from the HUD, so settings are easy to find and use.
 fn show_settings(app: &AppHandle) {
     if let Some(w) = app.get_webview_window("settings") {
@@ -424,7 +818,7 @@ fn show_settings(app: &AppHandle) {
     }
     let built = tauri::WebviewWindowBuilder::new(app, "settings", tauri::WebviewUrl::App("index.html".into()))
         .title("Brain settings")
-        .inner_size(820.0, 580.0)
+        .inner_size(860.0, 620.0)
         .min_inner_size(640.0, 440.0)
         .center()
         .initialization_script("window.__BRAIN_VIEW = 'settings';")
@@ -437,7 +831,14 @@ fn show_settings(app: &AppHandle) {
 fn show_hud(app: &AppHandle, focus: bool) {
     if let Some(w) = app.get_webview_window("main") {
         #[cfg(target_os = "linux")]
-        place_bottom_center(&w, CANVAS.0, CANVAS.1);
+        if platform::hyprland() {
+            let (width, height) = w.inner_size().ok().zip(w.scale_factor().ok())
+                .map(|(size, scale)| (size.width as f64 / scale, size.height as f64 / scale))
+                .unwrap_or(IDLE_HUD);
+            place_bottom_center(&w, width, height);
+        } else {
+            place_bottom_center(&w, CANVAS.0, CANVAS.1);
+        }
         let _ = w.show();
         if focus {
             let _ = w.set_focus();
@@ -451,9 +852,9 @@ fn trigger(app: &AppHandle, name: &str, pressed: bool) {
     let app = app.clone();
     let name = name.to_string();
     std::thread::spawn(move || {
-        if pressed && (name == "summon" || name.starts_with("dictate")) {
+        if pressed && matches!(name.as_str(), "summon" | "paste-last" | "dictate" | "dictate-toggle") {
             let w = platform::get_active_window();
-            if w.window_title != "Brain" {
+            if w.window_title != "Brain" && w.window_title != "Brain settings" {
                 *lock(&app.state::<Brain>().window) = w;
             }
         }
@@ -461,6 +862,7 @@ fn trigger(app: &AppHandle, name: &str, pressed: bool) {
             return show_settings(&app);
         }
         if name == "summon" {
+            app.state::<Brain>().speaker.stop();
             show_hud(&app, true);
         } else if pressed {
             show_hud(&app, false);
@@ -474,12 +876,16 @@ fn apply_shortcuts(app: &AppHandle, s: &Settings) -> Vec<String> {
     let _ = gs.unregister_all();
     // Wayland has no global-hotkey API for apps; on Hyprland Brain binds through the compositor instead.
     let (press, release) = if s.dictate_mode == "hold" { ("dictate-start", Some("dictate-stop")) } else { ("dictate", None) };
-    if let Some(errors) = platform::hypr_bind(&[(s.summon_key.as_str(), "summon", None), (s.dictate_key.as_str(), press, release)]) {
+    if let Some(errors) = platform::hypr_bind(&[
+        (s.summon_key.as_str(), "summon", None),
+        (s.dictate_key.as_str(), press, release),
+        (s.paste_last_key.as_str(), "paste-last", None),
+    ]) {
         return errors;
     }
     let mut keys = Vec::new();
     let mut errors = Vec::new();
-    for (name, key) in [("summon", &s.summon_key), ("dictate", &s.dictate_key)] {
+    for (name, key) in [("summon", &s.summon_key), ("dictate", &s.dictate_key), ("paste-last", &s.paste_last_key)] {
         if key.trim().is_empty() {
             continue;
         }
@@ -529,7 +935,14 @@ fn listen_ipc(app: AppHandle) {
                 "dictate-start" => trigger(&app, "dictate", true),
                 "dictate-stop" => trigger(&app, "dictate", false),
                 "dictate" => trigger(&app, "dictate-toggle", true),
-                "quit" => app.exit(0),
+                "paste-last" => trigger(&app, "paste-last", true),
+                "dream" => {
+                    let _ = spawn_dream(app.clone(), true);
+                }
+                "quit" => {
+                    app.state::<Brain>().speaker.stop();
+                    app.exit(0);
+                }
                 _ => {}
             }
         }
@@ -567,11 +980,15 @@ fn augment_path() {
 pub fn run() {
     let arg = std::env::args().nth(1).unwrap_or_default();
     let cmd = arg.trim_start_matches('-');
+    if matches!(cmd, "version" | "V") {
+        println!("brain {}", env!("CARGO_PKG_VERSION"));
+        return;
+    }
     // Opening Brain again from the app launcher brings up its settings.
     if send_ipc(if cmd.is_empty() { "settings" } else { cmd }) {
         return;
     }
-    if matches!(cmd, "quit" | "dictate-start" | "dictate-stop") {
+    if matches!(cmd, "quit" | "dictate-start" | "dictate-stop" | "paste-last" | "dream") {
         return;
     }
     let first_run = !file("settings.json").exists();
@@ -584,6 +1001,8 @@ pub fn run() {
         std::env::set_var("__NV_DISABLE_EXPLICIT_SYNC", "1");
     }
     let settings = load_settings();
+    let recorder = AudioRecorder::new();
+    let level_handle = recorder.level_handle();
 
     let builder = tauri::Builder::default();
     // Windows has no Unix socket, so a second launch hands its command to the running instance here.
@@ -592,7 +1011,14 @@ pub fn run() {
         match argv.get(1).map(|a| a.trim_start_matches('-')).unwrap_or("settings") {
             "summon" => trigger(app, "summon", true),
             "dictate" => trigger(app, "dictate-toggle", true),
-            "quit" => app.exit(0),
+            "paste-last" => trigger(app, "paste-last", true),
+            "dream" => {
+                let _ = spawn_dream(app.clone(), true);
+            }
+            "quit" => {
+                app.state::<Brain>().speaker.stop();
+                app.exit(0);
+            }
             "background" => {}
             _ => trigger(app, "settings", true),
         }
@@ -612,13 +1038,16 @@ pub fn run() {
                 .build(),
         )
         .manage(Brain {
-            rec: Mutex::new(AudioRecorder::new()),
+            rec: Mutex::new(recorder),
+            level: level_handle,
+            speaker: tts::Speaker::default(),
             runs: Runs::default(),
             next: AtomicU64::new(0),
             snaps: Mutex::new(HashMap::new()),
             settings: Mutex::new(settings.clone()),
             keys: Mutex::new(Vec::new()),
             ducked: AtomicBool::new(false),
+            dreaming: AtomicBool::new(false),
             window: Mutex::new(ActiveWindow::default()),
         })
         .setup(move |app| {
@@ -633,13 +1062,17 @@ pub fn run() {
             let menu = Menu::with_items(
                 app,
                 &[
-                    &MenuItem::with_id(app, "summon", "Summon Brain", true, None::<&str>)?,
+                    &MenuItem::with_id(app, "summon", "Talk to Brain", true, None::<&str>)?,
+                    &MenuItem::with_id(app, "paste-last", "Paste last dictation", true, None::<&str>)?,
                     &MenuItem::with_id(app, "settings", "Settings", true, None::<&str>)?,
                     &MenuItem::with_id(app, "quit", "Quit Brain", true, None::<&str>)?,
                 ],
             )?;
             let mut tray = TrayIconBuilder::with_id("brain").tooltip("Brain").menu(&menu).on_menu_event(|app, e| match e.id().as_ref() {
-                "quit" => app.exit(0),
+                "quit" => {
+                    app.state::<Brain>().speaker.stop();
+                    app.exit(0);
+                }
                 id => trigger(app, id, true),
             });
             if let Some(icon) = app.default_window_icon() {
@@ -648,9 +1081,13 @@ pub fn run() {
             tray.build(app)?;
             #[cfg(target_os = "linux")]
             {
-                platform::hypr_rule("brain", CANVAS.0, CANVAS.1, MARGIN);
+                let (width, height) = if platform::hyprland() { IDLE_HUD } else { CANVAS };
+                platform::hypr_rule("brain", width, height, MARGIN);
                 if let Some(w) = app.get_webview_window("main") {
-                    let _ = w.set_size(LogicalSize::new(CANVAS.0, CANVAS.1));
+                    if platform::hyprland() {
+                        let _ = w.set_min_size(None::<LogicalSize<f64>>);
+                    }
+                    let _ = w.set_size(LogicalSize::new(width, height));
                     set_input_region(&w, &[]);
                 }
             }
@@ -658,7 +1095,7 @@ pub fn run() {
             platform::hypr_float("Brain");
             if first_run {
                 let _ = std::fs::create_dir_all(config_dir());
-                let _ = std::fs::write(file("settings.json"), serde_json::to_string_pretty(&settings).unwrap_or_default());
+                let _ = memory::write_atomic(&file("settings.json"), &serde_json::to_string_pretty(&settings).unwrap_or_default());
             }
             if open_settings_now {
                 show_settings(&h);
@@ -679,6 +1116,25 @@ pub fn run() {
             rewind_preview,
             rewind,
             list_threads,
+            get_thread_history,
+            delete_thread,
+            get_memory,
+            save_memory,
+            get_instructions,
+            save_instructions,
+            reset_instructions,
+            get_skills,
+            save_skills,
+            get_dream_state,
+            get_dream_diary,
+            run_dream,
+            revert_dream,
+            speak_text,
+            stop_speaking,
+            list_dictations,
+            save_dictation,
+            paste_last_dictation,
+            check_update,
             context,
             screenshot,
             paste_text,
@@ -689,14 +1145,25 @@ pub fn run() {
             refocus,
             open_settings,
             summon,
+            run_example,
             focus_hud,
+            show_hud_passive,
             quit
         ])
-        .on_window_event(|w, e| {
-            if w.label() == "main" && matches!(e, tauri::WindowEvent::Focused(false)) {
-                std::thread::spawn(|| platform::hypr_focusable("Brain", false));
-            }
-        })
         .run(tauri::generate_context!())
         .expect("error while running Brain");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_newer_version;
+
+    #[test]
+    fn compares_semver_versions() {
+        assert!(is_newer_version("0.2.3", "0.3.0"));
+        assert!(is_newer_version("0.3.0", "v0.3.1"));
+        assert!(is_newer_version("0.3.0", "1.0.0"));
+        assert!(!is_newer_version("0.3.0", "0.3.0"));
+        assert!(!is_newer_version("0.3.0", "0.2.9"));
+    }
 }

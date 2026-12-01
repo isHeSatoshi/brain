@@ -23,6 +23,7 @@ pub struct RunOpts {
     pub fork: bool,
     pub cwd: Option<String>,
     pub files: Vec<String>,
+    pub system_prompt: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Default, PartialEq)]
@@ -54,6 +55,7 @@ pub fn build_command(o: &RunOpts) -> (String, Vec<String>) {
     let model = o.model.trim();
     let effort = o.effort.trim();
     let session = o.session.as_deref().filter(|s| !s.is_empty());
+    let sys_prompt = o.system_prompt.as_deref().map(str::trim).filter(|s| !s.is_empty());
     let mut prompt = o.prompt.clone();
     let attach_in_prompt: Vec<&String> = o
         .files
@@ -73,6 +75,7 @@ pub fn build_command(o: &RunOpts) -> (String, Vec<String>) {
             push(&["-p", "--output-format", "stream-json", "--verbose"]);
             if !model.is_empty() { push(&["--model", model]); }
             if !effort.is_empty() { push(&["--effort", effort]); }
+            if let Some(sp) = sys_prompt { push(&["--append-system-prompt", sp]); }
             let mode = if o.spec { Some("plan") } else {
                 match o.autonomy.as_str() { "low" => Some("acceptEdits"), "medium" => Some("auto"), "high" => Some("bypassPermissions"), _ => None }
             };
@@ -101,6 +104,11 @@ pub fn build_command(o: &RunOpts) -> (String, Vec<String>) {
             if o.spec {
                 prompt = format!("Plan only. Do not modify any files. Write a concise, numbered implementation spec for:\n\n{prompt}");
             }
+            if session.is_none() {
+                if let Some(sp) = sys_prompt {
+                    prompt = format!("<brain_instructions>\n{sp}\n</brain_instructions>\n\n{prompt}");
+                }
+            }
             a.push(prompt);
             ("codex".into(), a)
         }
@@ -114,6 +122,11 @@ pub fn build_command(o: &RunOpts) -> (String, Vec<String>) {
             if !o.spec && o.autonomy == "high" { push(&["--dangerously-skip-permissions"]); } else if let Some(m) = mode { push(&["--mode", m]); }
             // No fork support in antigravity: a fork continues the same conversation.
             if let Some(s) = session { push(&["--conversation", s]); }
+            if session.is_none() {
+                if let Some(sp) = sys_prompt {
+                    prompt = format!("<brain_instructions>\n{sp}\n</brain_instructions>\n\n{prompt}");
+                }
+            }
             // -p must be immediately followed by the prompt.
             a.push("-p".into());
             a.push(prompt);
@@ -123,6 +136,7 @@ pub fn build_command(o: &RunOpts) -> (String, Vec<String>) {
             push(&["exec", "-o", "stream-json"]);
             if !model.is_empty() { push(&["-m", model]); }
             if !effort.is_empty() { push(&["-r", effort]); }
+            if let Some(sp) = sys_prompt { push(&["--append-system-prompt", sp]); }
             if matches!(o.autonomy.as_str(), "low" | "medium" | "high") { push(&["--auto", &o.autonomy]); }
             if o.spec { push(&["--use-spec"]); }
             if let Some(s) = session { push(&[if o.fork { "--fork" } else { "-s" }, s]); }
@@ -240,10 +254,11 @@ pub fn parse_line(engine: &str, v: &Value) -> Vec<AgentEvent> {
         _ => match ty {
             "system" if v["subtype"] == "init" => vec![AgentEvent { session: s(&v["session_id"]), ..ev("init") }],
             "message" if v["role"] == "assistant" => s(&v["text"]).map(|t| vec![AgentEvent { text: Some(t), ..ev("text") }]).unwrap_or_default(),
-            "tool_call" => vec![tool_ev(
-                v["toolName"].as_str().or(v["name"].as_str()).unwrap_or("tool"),
-                short(&v["parameters"]).to_string() + &short(&v["input"]),
-            )],
+            "tool_call" => {
+                let p = short(&v["parameters"]);
+                let detail = if p.is_empty() { short(&v["input"]) } else { p };
+                vec![tool_ev(v["toolName"].as_str().or(v["name"].as_str()).unwrap_or("tool"), detail)]
+            }
             "completion" => vec![AgentEvent { text: s(&v["finalText"]), session: s(&v["session_id"]), ..ev("done") }],
             "error" => {
                 let msg = s(&v["message"]).or_else(|| s(&v["error"])).unwrap_or_else(|| "Droid error".into());
@@ -366,7 +381,7 @@ where
         if !finished {
             std::thread::sleep(std::time::Duration::from_millis(50));
             let err = err_buf.lock().map(|b| b.clone()).unwrap_or_default();
-            let tail: String = err.lines().filter(|l| !l.trim().is_empty()).last().unwrap_or("").to_string();
+            let tail: String = err.lines().rfind(|l| !l.trim().is_empty()).unwrap_or("").to_string();
             let stopped = status.map(|s| !s.success() && s.code().is_none()).unwrap_or(false);
             let msg = if stopped { "Stopped".to_string() } else if tail.is_empty() {
                 format!("{engine} exited without a reply ({})", status.map(|s| s.to_string()).unwrap_or_default())
@@ -451,5 +466,23 @@ mod tests {
         assert_eq!(g[0].kind, "delta");
         let g = parse_line("antigravity", &json!({"event":"result","result":{"status":"SUCCESS","response":"done","conversation_id":"c"}}));
         assert_eq!(g[0].session.as_deref(), Some("c"));
+        let dt = parse_line("droid", &json!({"type":"tool_call","toolName":"Read","parameters":{"file_path":"a.rs"},"input":{"file_path":"a.rs"}}));
+        assert_eq!(dt[0].text.as_deref(), Some("Read · a.rs"));
+    }
+
+    #[test]
+    fn system_prompt_passes_to_each_engine() {
+        let mut o = opts("droid");
+        o.system_prompt = Some("Be concise".into());
+        assert!(build_command(&o).1.windows(2).any(|w| w == ["--append-system-prompt", "Be concise"]));
+        o.engine = "claude".into();
+        assert!(build_command(&o).1.windows(2).any(|w| w == ["--append-system-prompt", "Be concise"]));
+        o.engine = "codex".into();
+        assert!(build_command(&o).1.last().unwrap().contains("<brain_instructions>\nBe concise\n</brain_instructions>"));
+        o.engine = "antigravity".into();
+        assert!(build_command(&o).1.last().unwrap().contains("<brain_instructions>\nBe concise\n</brain_instructions>"));
+        // Follow-up turns on codex/antigravity shouldn't duplicate the preamble.
+        o.session = Some("S1".into());
+        assert!(!build_command(&o).1.last().unwrap().contains("<brain_instructions>"));
     }
 }
