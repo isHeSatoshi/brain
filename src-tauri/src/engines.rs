@@ -393,6 +393,277 @@ where
     Ok(())
 }
 
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct ModelOption {
+    pub id: String,
+    pub label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supports_reasoning: Option<bool>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub efforts: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_effort: Option<String>,
+    #[serde(default)]
+    pub is_default: bool,
+    #[serde(default)]
+    pub custom: bool,
+    #[serde(default)]
+    pub deprecated: bool,
+}
+
+/// Parses `droid exec --help` for Available Models, Custom Models, and per-model reasoning efforts.
+pub fn parse_droid_help_models(help: &str) -> Vec<ModelOption> {
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Sec { None, Available, Custom, Details }
+
+    let mut sec = Sec::None;
+    let mut models: Vec<ModelOption> = Vec::new();
+    let mut details: HashMap<String, (bool, Vec<String>, Option<String>)> = HashMap::new();
+
+    for line in help.lines() {
+        let trimmed = line.trim();
+        if trimmed == "Available Models:" {
+            sec = Sec::Available;
+            continue;
+        }
+        if trimmed == "Custom Models:" {
+            sec = Sec::Custom;
+            continue;
+        }
+        if trimmed == "Model details:" {
+            sec = Sec::Details;
+            continue;
+        }
+        if trimmed.is_empty() {
+            sec = Sec::None;
+            continue;
+        }
+        if !line.starts_with(' ') && !line.starts_with('\t') {
+            sec = Sec::None;
+            continue;
+        }
+
+        match sec {
+            Sec::Available | Sec::Custom => {
+                // Lines look like: "  claude-opus-5-5              Opus 5.5 (default)"
+                let mut split = trimmed.splitn(2, char::is_whitespace);
+                let Some(id) = split.next().filter(|s| !s.is_empty()) else { continue };
+                let raw_label = split.next().map(str::trim).unwrap_or(id);
+                let is_default = raw_label.contains("(default)");
+                let deprecated = raw_label.contains("[Deprecated]");
+                let custom = sec == Sec::Custom || id.starts_with("custom:") || raw_label.contains("(CUSTOM)");
+                let label = if raw_label.is_empty() { id.to_string() } else { raw_label.to_string() };
+                if !models.iter().any(|m| m.id == id) {
+                    models.push(ModelOption {
+                        id: id.to_string(),
+                        label,
+                        supports_reasoning: None,
+                        efforts: Vec::new(),
+                        default_effort: None,
+                        is_default,
+                        custom,
+                        deprecated,
+                    });
+                }
+            }
+            Sec::Details => {
+                // Lines look like: "  - Opus 5.5: supports reasoning: Yes; supported: [low, medium, high]; default: medium"
+                let Some(rest) = trimmed.strip_prefix("- ") else { continue };
+                let Some((name, meta)) = rest.split_once(": ") else { continue };
+                let supports_reasoning = meta
+                    .split("supports reasoning:")
+                    .nth(1)
+                    .map(|s| s.trim_start().to_ascii_lowercase().starts_with("yes"))
+                    .unwrap_or(false);
+                let efforts: Vec<String> = meta
+                    .split("supported: [")
+                    .nth(1)
+                    .and_then(|s| s.split(']').next())
+                    .map(|list| {
+                        list.split(',')
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty() && *s != "none")
+                            .map(String::from)
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let default_effort = meta
+                    .split("default: ")
+                    .nth(1)
+                    .map(|s| s.split(';').next().unwrap_or(s).trim())
+                    .filter(|s| !s.is_empty() && *s != "none")
+                    .map(String::from);
+                details.insert(name.trim().to_string(), (supports_reasoning, efforts, default_effort));
+            }
+            Sec::None => {}
+        }
+    }
+
+    for m in &mut models {
+        let key = m
+            .label
+            .replace(" (default)", "")
+            .replace(" (CUSTOM)", "")
+            .trim()
+            .to_string();
+        if let Some((supports, effs, def)) = details.get(&key) {
+            m.supports_reasoning = Some(*supports);
+            m.efforts = effs.clone();
+            m.default_effort = def.clone();
+        }
+    }
+    models
+}
+
+/// Parses `antigravity models` tab-separated output (`<id>\t<label>`).
+pub fn parse_antigravity_models(out: &str) -> Vec<ModelOption> {
+    let mut models = Vec::new();
+    for line in out.lines() {
+        let Some((id, label)) = line.split_once('\t') else { continue };
+        let (id, label) = (id.trim(), label.trim());
+        if id.is_empty() || label.is_empty() {
+            continue;
+        }
+        if !models.iter().any(|m: &ModelOption| m.id == id) {
+            models.push(ModelOption {
+                id: id.to_string(),
+                label: label.to_string(),
+                supports_reasoning: None,
+                efforts: Vec::new(),
+                default_effort: None,
+                is_default: false,
+                custom: false,
+                deprecated: false,
+            });
+        }
+    }
+    models
+}
+
+/// Parses the `result` object from a `droid.initialize_session` JSON-RPC response, which contains
+/// the full live feature-flagged, org-policy-filtered, and custom model catalog with exact reasoning efforts.
+pub fn parse_droid_rpc_models(v: &Value) -> Vec<ModelOption> {
+    let result = &v["result"];
+    let Some(arr) = result["availableModels"].as_array() else { return Vec::new() };
+    let default_id = result["settings"]["modelId"].as_str().unwrap_or("");
+    let mut models = Vec::with_capacity(arr.len());
+
+    for item in arr {
+        let Some(id) = item["id"].as_str().filter(|s| !s.is_empty()) else { continue };
+        let label = item["displayName"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .unwrap_or(id)
+            .to_string();
+        let raw_efforts: Vec<String> = item["supportedReasoningEfforts"]
+            .as_array()
+            .map(|a| a.iter().filter_map(|x| x.as_str()).map(String::from).collect())
+            .unwrap_or_default();
+        let only_none = raw_efforts.is_empty() || (raw_efforts.len() == 1 && raw_efforts[0] == "none");
+        let supports_reasoning = if item["supportedReasoningEfforts"].is_array() {
+            Some(!only_none)
+        } else {
+            None
+        };
+        let efforts = if only_none { Vec::new() } else { raw_efforts };
+        let default_effort = item["defaultReasoningEffort"]
+            .as_str()
+            .filter(|s| !s.is_empty() && !(only_none && *s == "none"))
+            .map(String::from);
+        let deprecated = item["deprecated"].as_bool().unwrap_or(false) || label.contains("[Deprecated]");
+        let custom = item["isCustom"].as_bool().unwrap_or(false) || id.starts_with("custom:");
+        let is_default = !default_id.is_empty() && id == default_id;
+
+        if !models.iter().any(|m: &ModelOption| m.id == id) {
+            models.push(ModelOption {
+                id: id.to_string(),
+                label,
+                supports_reasoning,
+                efforts,
+                default_effort,
+                is_default,
+                custom,
+                deprecated,
+            });
+        }
+    }
+    models
+}
+
+fn discover_droid_rpc_models(path: &std::path::Path) -> Vec<ModelOption> {
+    use std::io::Write;
+    let mut cmd = Command::new(path);
+    hide_console(&mut cmd);
+    cmd.args(["exec", "-o", "stream-jsonrpc", "--input-format", "stream-jsonrpc"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
+    let Ok(mut child) = cmd.spawn() else { return Vec::new() };
+    let cwd = std::env::temp_dir().to_string_lossy().into_owned();
+    let req = serde_json::json!({
+        "jsonrpc": "2.0",
+        "factoryApiVersion": "1.0.0",
+        "type": "request",
+        "id": "1",
+        "method": "droid.initialize_session",
+        "params": { "machineId": "brain", "cwd": cwd }
+    });
+    if let Some(mut stdin) = child.stdin.take() {
+        let _ = writeln!(stdin, "{req}");
+    }
+    let Some(stdout) = child.stdout.take() else {
+        kill_tree(&mut child);
+        let _ = child.wait();
+        return Vec::new();
+    };
+    let mut found = Vec::new();
+    for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+        let Ok(v) = serde_json::from_str::<Value>(line.trim()) else { continue };
+        if v["id"] == "1" {
+            found = parse_droid_rpc_models(&v);
+            break;
+        }
+    }
+    kill_tree(&mut child);
+    let _ = child.wait();
+    found
+}
+
+/// Dynamically discovers models supported by the installed CLI (`droid` and `antigravity`).
+pub fn discover_models(engine: &str) -> Vec<ModelOption> {
+    match engine {
+        "droid" => {
+            let Some(path) = which("droid") else { return Vec::new() };
+            let rpc = discover_droid_rpc_models(&path);
+            if !rpc.is_empty() {
+                return rpc;
+            }
+            let mut cmd = Command::new(path);
+            hide_console(&mut cmd);
+            let Ok(out) = cmd.args(["exec", "--help"]).stdin(Stdio::null()).output() else { return Vec::new() };
+            let combined = format!(
+                "{}\n{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            parse_droid_help_models(&combined)
+        }
+        "antigravity" => {
+            let Some(path) = which("antigravity") else { return Vec::new() };
+            let mut cmd = Command::new(path);
+            hide_console(&mut cmd);
+            let Ok(out) = cmd.args(["models"]).stdin(Stdio::null()).output() else { return Vec::new() };
+            parse_antigravity_models(&String::from_utf8_lossy(&out.stdout))
+        }
+        _ => Vec::new(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -484,5 +755,73 @@ mod tests {
         // Follow-up turns on codex/antigravity shouldn't duplicate the preamble.
         o.session = Some("S1".into());
         assert!(!build_command(&o).1.last().unwrap().contains("<brain_instructions>"));
+    }
+
+    #[test]
+    fn parses_droid_help_models_and_efforts() {
+        let sample = "\
+Available Models:
+  auto                         Auto Model
+  claude-opus-5-5              Opus 5.5 (default)
+  gpt-6-astra                  GPT-6 Astra
+  minimax-m2.7                 MiniMax M2.7 [Deprecated]
+
+Custom Models:
+  custom:my-model              My Custom Model (CUSTOM)
+
+Model details:
+  - Auto Model: supports reasoning: No; supported: [none]; default: none
+  - Opus 5.5: supports reasoning: Yes; supported: [low, medium, high, xhigh, max]; default: medium
+  - GPT-6 Astra: supports reasoning: Yes; supported: [low, medium, high]; default: high
+";
+        let list = parse_droid_help_models(sample);
+        assert_eq!(list.len(), 5);
+        assert_eq!(list[0].id, "auto");
+        assert_eq!(list[0].supports_reasoning, Some(false));
+        assert!(list[0].efforts.is_empty());
+        assert_eq!(list[1].id, "claude-opus-5-5");
+        assert!(list[1].is_default);
+        assert_eq!(list[1].supports_reasoning, Some(true));
+        assert_eq!(list[1].efforts, vec!["low", "medium", "high", "xhigh", "max"]);
+        assert_eq!(list[1].default_effort.as_deref(), Some("medium"));
+        assert!(list[3].deprecated);
+        assert_eq!(list[4].id, "custom:my-model");
+        assert!(list[4].custom);
+        assert_eq!(list[4].supports_reasoning, None);
+    }
+
+    #[test]
+    fn parses_droid_rpc_models_response() {
+        let resp = json!({
+            "id": "1",
+            "result": {
+                "settings": { "modelId": "gpt-6.2-sol" },
+                "availableModels": [
+                    { "id": "auto", "displayName": "Auto Model", "supportedReasoningEfforts": ["none"], "defaultReasoningEffort": "none", "deprecated": false, "isCustom": false },
+                    { "id": "gpt-6.2-sol", "displayName": "GPT-6.2 Sol", "supportedReasoningEfforts": ["low", "medium", "high", "xhigh", "max"], "defaultReasoningEffort": "medium", "deprecated": false, "isCustom": false },
+                    { "id": "gemini-4-neon", "displayName": "Gemini 4 Neon", "supportedReasoningEfforts": ["low", "medium", "high", "xhigh"], "defaultReasoningEffort": "high", "deprecated": false, "isCustom": false },
+                    { "id": "custom:my-fast", "displayName": "My Fast (CUSTOM)", "supportedReasoningEfforts": ["low", "high"], "defaultReasoningEffort": "high", "isCustom": true }
+                ]
+            }
+        });
+        let list = parse_droid_rpc_models(&resp);
+        assert_eq!(list.len(), 4);
+        assert_eq!(list[0].supports_reasoning, Some(false));
+        assert!(list[0].efforts.is_empty());
+        assert_eq!(list[1].id, "gpt-6.2-sol");
+        assert!(list[1].is_default);
+        assert_eq!(list[1].default_effort.as_deref(), Some("medium"));
+        assert_eq!(list[2].id, "gemini-4-neon");
+        assert_eq!(list[2].efforts, vec!["low", "medium", "high", "xhigh"]);
+        assert!(list[3].custom);
+    }
+
+    #[test]
+    fn parses_antigravity_models_output() {
+        let sample = "Fetching available models...\ngemini-4-hydrogen-high\tGemini 4 Hydrogen (High)\ngemini-4-hydrogen-low\tGemini 4 Hydrogen (Low)\n";
+        let list = parse_antigravity_models(sample);
+        assert_eq!(list.len(), 2);
+        assert_eq!(list[0].id, "gemini-4-hydrogen-high");
+        assert_eq!(list[0].label, "Gemini 4 Hydrogen (High)");
     }
 }

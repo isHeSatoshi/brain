@@ -200,7 +200,7 @@ html.win #app { position: static; transform: none; display: grid; grid-template-
 .rd.after { margin-top: 12px; }
 .inline { display: flex; align-items: center; gap: 8px; }
 .field { width: 220px; flex: none; font: inherit; font-size: 12.5px; color: var(--fg); background: var(--well); border: 1px solid var(--line); border-radius: 8px; padding: 6px 9px; outline: 0; }
-select.field { appearance: none; -webkit-appearance: none; cursor: pointer; }
+select.field { width: 260px; appearance: none; -webkit-appearance: none; cursor: pointer; }
 .field:focus, .editor:focus { border-color: rgba(255, 255, 255, 0.35); }
 .field::placeholder, .editor::placeholder { color: var(--dim); }
 .editor {

@@ -863,12 +863,46 @@ async function cycleEngine() {
   flash(NAMES[S.engine], 1200);
 }
 
-async function summon() {
+let summonHeld = false;
+let summonStarting = false;
+
+async function onSummon(pressed: boolean, forceToggle: boolean) {
+  const hold = !forceToggle && S.summon_mode !== 'toggle';
+  if (!hold) {
+    if (!pressed) return;
+    stopSpeech();
+    [ctx, status] = await Promise.all([invoke<Ctx>('context').catch(() => null), invoke<Status>('status').catch(() => status)]);
+    if (mode === 'listening') return finishListening(true);
+    if (mode === 'typing') return input.focus();
+    voiceReady() ? startListening() : openTyping();
+    return;
+  }
+  if (!pressed) {
+    summonHeld = false;
+    if (mode === 'listening') await finishListening(true);
+    return;
+  }
+  if (summonHeld || summonStarting || mode === 'listening' || mode === 'transcribing' || mode === 'dictating') return;
+  summonHeld = true;
+  summonStarting = true;
   stopSpeech();
   [ctx, status] = await Promise.all([invoke<Ctx>('context').catch(() => null), invoke<Status>('status').catch(() => status)]);
-  if (mode === 'listening') return finishListening(true);
-  if (mode === 'typing') return input.focus();
-  voiceReady() ? startListening() : openTyping();
+  if (mode === 'typing') {
+    summonStarting = false;
+    summonHeld = false;
+    return input.focus();
+  }
+  if (!voiceReady()) {
+    summonStarting = false;
+    summonHeld = false;
+    return openTyping();
+  }
+  await startListening();
+  summonStarting = false;
+  // If the key was released while recording was initializing, finish cleanly right away.
+  if (!summonHeld && (mode as Mode) === 'listening') {
+    await finishListening(true);
+  }
 }
 
 function onEscape() {
@@ -885,10 +919,21 @@ function onEscape() {
 
 // ---------- wiring ----------
 window.addEventListener('keydown', (e) => {
-  if (e.key === 'Escape') { e.preventDefault(); onEscape(); }
+  if (e.key === 'Escape') { summonHeld = false; e.preventDefault(); onEscape(); }
   else if (e.key === 'Enter' && !e.shiftKey) {
-    if (mode === 'listening') { e.preventDefault(); finishListening(true); }
+    if (mode === 'listening') { summonHeld = false; e.preventDefault(); finishListening(true); }
     else if (document.activeElement === input) { e.preventDefault(); sendTyped(); }
+  }
+});
+
+// Fallback release guard when HUD has focus and user lifts the summon key after releasing modifiers first.
+window.addEventListener('keyup', (e) => {
+  if (!summonHeld || !S || S.summon_mode === 'toggle') return;
+  const parts = (S.summon_key || '').split('+').map((s) => s.trim().toLowerCase());
+  const mainKey = parts[parts.length - 1];
+  const k = e.key === ' ' ? 'space' : e.key.toLowerCase();
+  if (k === mainKey || e.code.toLowerCase() === mainKey) {
+    onSummon(false, false);
   }
 });
 
@@ -948,7 +993,8 @@ listen<{ running: boolean; last_summary: string }>('dream', ({ payload }) => {
   wasDreaming = payload.running;
 });
 listen<{ name: string; pressed: boolean; prompt?: string }>('trigger', ({ payload }) => {
-  if (payload.name === 'summon') summon();
+  if (payload.name === 'summon') onSummon(payload.pressed, false);
+  else if (payload.name === 'summon-toggle') onSummon(true, true);
   else if (payload.name === 'dictate') onDictate(payload.pressed, false);
   else if (payload.name === 'dictate-toggle') onDictate(true, true);
   else if (payload.name === 'paste-last') pasteLast();

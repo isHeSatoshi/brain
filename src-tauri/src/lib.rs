@@ -40,11 +40,18 @@ pub struct Settings {
     pub dream_every: u32,
     pub tts_voice: String,
     pub summon_key: String,
+    #[serde(default = "default_hold")]
+    pub summon_mode: String,
     pub dictate_key: String,
     pub paste_last_key: String,
+    #[serde(default = "default_hold")]
     pub dictate_mode: String,
     pub default_cwd: String,
     pub autostart: bool,
+}
+
+fn default_hold() -> String {
+    "hold".into()
 }
 
 impl Default for Settings {
@@ -65,6 +72,7 @@ impl Default for Settings {
             dream_every: 5,
             tts_voice: String::new(),
             summon_key: if cfg!(target_os = "macos") { "Cmd+J" } else { "Ctrl+Shift+Space" }.into(),
+            summon_mode: "hold".into(),
             dictate_key: if cfg!(target_os = "macos") { "Alt+Cmd+J" } else { "Ctrl+Alt+D" }.into(),
             paste_last_key: if cfg!(target_os = "macos") { "Alt+Shift+V" } else { "Ctrl+Alt+V" }.into(),
             dictate_mode: "hold".into(),
@@ -179,6 +187,7 @@ fn save_settings(app: AppHandle, st: State<Brain>, settings: Settings) -> Result
         }
     }
     if prev.summon_key != settings.summon_key
+        || prev.summon_mode != settings.summon_mode
         || prev.dictate_key != settings.dictate_key
         || prev.paste_last_key != settings.paste_last_key
         || prev.dictate_mode != settings.dictate_mode
@@ -250,6 +259,13 @@ fn status(app: AppHandle, st: State<Brain>) -> Status {
         config: config_dir().to_string_lossy().into(),
         version: app.package_info().version.to_string(),
     }
+}
+
+#[tauri::command]
+async fn list_models(engine: String) -> Vec<engines::ModelOption> {
+    tauri::async_runtime::spawn_blocking(move || engines::discover_models(&engine))
+        .await
+        .unwrap_or_default()
 }
 
 #[tauri::command]
@@ -798,7 +814,7 @@ fn open_settings(app: AppHandle) {
 
 #[tauri::command]
 fn summon(app: AppHandle) {
-    trigger(&app, "summon", true);
+    trigger(&app, "summon-toggle", true);
 }
 
 #[tauri::command]
@@ -852,7 +868,7 @@ fn trigger(app: &AppHandle, name: &str, pressed: bool) {
     let app = app.clone();
     let name = name.to_string();
     std::thread::spawn(move || {
-        if pressed && matches!(name.as_str(), "summon" | "paste-last" | "dictate" | "dictate-toggle") {
+        if pressed && matches!(name.as_str(), "summon" | "summon-toggle" | "paste-last" | "dictate" | "dictate-toggle") {
             let w = platform::get_active_window();
             if w.window_title != "Brain" && w.window_title != "Brain settings" {
                 *lock(&app.state::<Brain>().window) = w;
@@ -861,9 +877,11 @@ fn trigger(app: &AppHandle, name: &str, pressed: bool) {
         if name == "settings" {
             return show_settings(&app);
         }
-        if name == "summon" {
-            app.state::<Brain>().speaker.stop();
-            show_hud(&app, true);
+        if matches!(name.as_str(), "summon" | "summon-toggle") {
+            if pressed {
+                app.state::<Brain>().speaker.stop();
+                show_hud(&app, true);
+            }
         } else if pressed {
             show_hud(&app, false);
         }
@@ -875,10 +893,11 @@ fn apply_shortcuts(app: &AppHandle, s: &Settings) -> Vec<String> {
     let gs = app.global_shortcut();
     let _ = gs.unregister_all();
     // Wayland has no global-hotkey API for apps; on Hyprland Brain binds through the compositor instead.
-    let (press, release) = if s.dictate_mode == "hold" { ("dictate-start", Some("dictate-stop")) } else { ("dictate", None) };
+    let (s_press, s_release) = if s.summon_mode == "toggle" { ("summon", None) } else { ("summon-start", Some("summon-stop")) };
+    let (d_press, d_release) = if s.dictate_mode == "toggle" { ("dictate", None) } else { ("dictate-start", Some("dictate-stop")) };
     if let Some(errors) = platform::hypr_bind(&[
-        (s.summon_key.as_str(), "summon", None),
-        (s.dictate_key.as_str(), press, release),
+        (s.summon_key.as_str(), s_press, s_release),
+        (s.dictate_key.as_str(), d_press, d_release),
         (s.paste_last_key.as_str(), "paste-last", None),
     ]) {
         return errors;
@@ -930,7 +949,9 @@ fn listen_ipc(app: AppHandle) {
             let mut msg = String::new();
             let _ = stream.read_to_string(&mut msg);
             match msg.trim() {
-                "summon" | "" => trigger(&app, "summon", true),
+                "summon-start" => trigger(&app, "summon", true),
+                "summon-stop" => trigger(&app, "summon", false),
+                "summon" | "" => trigger(&app, "summon-toggle", true),
                 "settings" => trigger(&app, "settings", true),
                 "dictate-start" => trigger(&app, "dictate", true),
                 "dictate-stop" => trigger(&app, "dictate", false),
@@ -988,7 +1009,7 @@ pub fn run() {
     if send_ipc(if cmd.is_empty() { "settings" } else { cmd }) {
         return;
     }
-    if matches!(cmd, "quit" | "dictate-start" | "dictate-stop" | "paste-last" | "dream") {
+    if matches!(cmd, "quit" | "summon-start" | "summon-stop" | "dictate-start" | "dictate-stop" | "paste-last" | "dream") {
         return;
     }
     let first_run = !file("settings.json").exists();
@@ -1009,7 +1030,7 @@ pub fn run() {
     #[cfg(windows)]
     let builder = builder.plugin(tauri_plugin_single_instance::init(|app, argv, _| {
         match argv.get(1).map(|a| a.trim_start_matches('-')).unwrap_or("settings") {
-            "summon" => trigger(app, "summon", true),
+            "summon" => trigger(app, "summon-toggle", true),
             "dictate" => trigger(app, "dictate-toggle", true),
             "paste-last" => trigger(app, "paste-last", true),
             "dream" => {
@@ -1030,7 +1051,7 @@ pub fn run() {
                     let name = lock(&app.state::<Brain>().keys).iter().find(|(id, _)| *id == sc.id()).map(|(_, n)| *n);
                     if let Some(n) = name {
                         let pressed = event.state() == ShortcutState::Pressed;
-                        if pressed || n == "dictate" {
+                        if pressed || n == "dictate" || n == "summon" {
                             trigger(app, n, pressed);
                         }
                     }
@@ -1073,6 +1094,7 @@ pub fn run() {
                     app.state::<Brain>().speaker.stop();
                     app.exit(0);
                 }
+                "summon" => trigger(app, "summon-toggle", true),
                 id => trigger(app, id, true),
             });
             if let Some(icon) = app.default_window_icon() {
@@ -1106,6 +1128,7 @@ pub fn run() {
             get_settings,
             save_settings,
             status,
+            list_models,
             start_recording,
             level,
             cancel_recording,
@@ -1157,6 +1180,13 @@ pub fn run() {
 #[cfg(test)]
 mod tests {
     use super::is_newer_version;
+
+    #[test]
+    fn settings_defaults_summon_and_dictate_to_hold() {
+        let s: super::Settings = serde_json::from_str(r#"{"engine":"droid"}"#).expect("deserializes partial settings");
+        assert_eq!(s.summon_mode, "hold");
+        assert_eq!(s.dictate_mode, "hold");
+    }
 
     #[test]
     fn compares_semver_versions() {

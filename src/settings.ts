@@ -1,7 +1,7 @@
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import { ago, btn, h, icon, md } from './ui';
-import { EFFORTS, emptyStatus, logo, MODELS, NAMES, ORDER, VOICE_NAMES, VOICES, voiceReady, type DreamState, type Engine, type Settings, type Status, type Voice } from './shared';
+import { EFFORTS, emptyStatus, logo, MODELS, NAMES, ORDER, VOICE_NAMES, VOICES, voiceReady, type DreamState, type Engine, type ModelOption, type Settings, type Status, type Voice } from './shared';
 
 type Page = 'start' | 'agent' | 'voice' | 'memory' | 'shortcuts' | 'general';
 const PAGES: [Page, string][] = [
@@ -39,6 +39,98 @@ let instructionsText = '';
 let memoryLoaded = false;
 let updateInfo: UpdateInfo | null = null;
 let checkingUpdate = false;
+const liveModels: Partial<Record<Engine, ModelOption[]>> = {};
+const loadingModels = new Set<Engine>();
+
+async function ensureModels(eng: Engine, force = false) {
+  if (!status.engines[eng]) return;
+  if (!force && (liveModels[eng] !== undefined || loadingModels.has(eng))) return;
+  loadingModels.add(eng);
+  if (force && page === 'agent' && S?.engine === eng) render();
+  try {
+    const list = await invoke<ModelOption[]>('list_models', { engine: eng });
+    liveModels[eng] = list;
+  } catch {
+    liveModels[eng] = liveModels[eng] ?? [];
+  } finally {
+    loadingModels.delete(eng);
+    if (page === 'agent' && S?.engine === eng) render();
+  }
+}
+
+function modelOptions(eng: Engine): [string, string][] {
+  const discovered = liveModels[eng];
+  if (!discovered || !discovered.length) return MODELS[eng];
+  const def = discovered.find((m) => m.is_default);
+  const defLabel = def ? `Default (${def.label.replace(/\s*\(default\)/i, '')})` : 'Default';
+  const active = discovered.filter((m) => !m.custom && !m.deprecated);
+  const custom = discovered.filter((m) => m.custom && !m.deprecated);
+  const deprecated = discovered.filter((m) => m.deprecated);
+  const fmt = (m: ModelOption): [string, string] => [m.id, m.label];
+  return [
+    ['', defLabel],
+    ...active.map(fmt),
+    ...custom.map(fmt),
+    ...deprecated.map(fmt),
+  ];
+}
+
+function activeModelMeta(eng: Engine, modelId?: string): ModelOption | undefined {
+  const discovered = liveModels[eng];
+  if (!discovered || !discovered.length) return undefined;
+  const id = modelId !== undefined ? modelId : (S.models[eng] ?? '');
+  return id ? discovered.find((m) => m.id === id) : discovered.find((m) => m.is_default);
+}
+
+const capEffort = (s: string) => s === 'xhigh' ? 'XHigh' : s.charAt(0).toUpperCase() + s.slice(1);
+
+function effortInfo(eng: Engine): { options: [string, string][]; disabled: boolean; desc: string } {
+  const match = activeModelMeta(eng);
+  if (!match) {
+    return { options: EFFORTS[eng], disabled: false, desc: 'How hard the model thinks. Higher is slower but smarter.' };
+  }
+  const cleanName = match.label.replace(/\s*\(default\)/i, '').trim();
+  if (match.supports_reasoning === false) {
+    return {
+      options: [['', 'Not supported']],
+      disabled: true,
+      desc: `${cleanName} does not use a reasoning effort setting.`,
+    };
+  }
+  if (match.efforts && match.efforts.length) {
+    const defLabel = match.default_effort ? `Default (${capEffort(match.default_effort)})` : 'Default';
+    return {
+      options: [['', defLabel], ...match.efforts.map((e): [string, string] => [e, capEffort(e)])],
+      disabled: false,
+      desc: `Reasoning level for ${cleanName} (${match.efforts.map(capEffort).join(', ')}).`,
+    };
+  }
+  return {
+    options: EFFORTS[eng],
+    disabled: false,
+    desc: `Reasoning level for ${cleanName}.`,
+  };
+}
+
+function pickModel(eng: Engine, modelId: string) {
+  const nextModels = { ...S.models, [eng]: modelId };
+  const nextEfforts = { ...S.efforts };
+  const meta = activeModelMeta(eng, modelId);
+  const curEff = nextEfforts[eng] ?? '';
+  if (meta) {
+    if (meta.supports_reasoning === false) {
+      nextEfforts[eng] = '';
+    } else if (meta.efforts && meta.efforts.length) {
+      // If current reasoning effort isn't supported by the newly selected model, adopt that model's default.
+      if (curEff && !meta.efforts.includes(curEff)) {
+        nextEfforts[eng] = meta.default_effort ?? '';
+      } else if (!curEff && meta.default_effort) {
+        nextEfforts[eng] = meta.default_effort;
+      }
+    }
+  }
+  change({ models: nextModels, efforts: nextEfforts });
+}
 
 document.documentElement.classList.add('win');
 const app = document.getElementById('app')!;
@@ -186,7 +278,7 @@ function startPage() {
         installed.length ? `Using ${NAMES[S.engine]}. Found: ${installed.map((e) => NAMES[e]).join(', ')}.` : 'Install Factory, Claude Code, Codex or Gemini. Brain uses their command-line tools and your existing login.',
         btn(installed.length ? 'Change' : 'Show me', () => go('agent'))),
       step(2, voiceReady(status), 'Turn on voice', voiceLine(), btn(voiceReady(status) ? 'Change' : 'Show me', () => go('voice'))),
-      step(3, true, 'Use your shortcuts', h('span', {}, kbd(S.summon_key), ' talk to your agent · ', kbd(S.dictate_key), S.dictate_mode === 'hold' ? ' hold to dictate' : ' dictate'),
+      step(3, true, 'Use your shortcuts', h('span', {}, kbd(S.summon_key), S.summon_mode === 'toggle' ? ' talk to your agent · ' : ' hold to talk · ', kbd(S.dictate_key), S.dictate_mode === 'toggle' ? ' dictate' : ' hold to dictate'),
         btn('Change', () => go('shortcuts'))),
       step(4, helpers.ok, 'Desktop helpers', helpers.desc, null)),
     h('div', { class: 'try' }, h('button', { class: 'btn primary big', onclick: () => invoke('summon') }, 'Talk to Brain'),
@@ -204,16 +296,31 @@ function startPage() {
 
 function agentPage() {
   const eng = S.engine;
+  ensureModels(eng);
+  const discovered = liveModels[eng];
+  const modelDesc = loadingModels.has(eng)
+    ? `Loading models from ${NAMES[eng]} CLI…`
+    : discovered && discovered.length
+      ? `${discovered.length} models discovered directly from your ${NAMES[eng]} CLI.`
+      : 'Which model the agent runs.';
+  const canRefresh = (eng === 'droid' || eng === 'antigravity') && status.engines[eng];
   const cards = h('div', { class: 'engines' }, ...ORDER.map((e) =>
-    h('button', { class: `eng${e === eng ? ' on' : ''}${status.engines[e] ? '' : ' off'}`, onclick: () => change({ engine: e }) },
+    h('button', { class: `eng${e === eng ? ' on' : ''}${status.engines[e] ? '' : ' off'}`, onclick: () => { change({ engine: e }); ensureModels(e); } },
       logo(e, 26), h('span', { class: 'en' }, NAMES[e]), h('span', { class: 'es' }, status.engines[e] ? 'Installed' : 'Not installed'))));
   return [
     h('header', {}, h('h1', {}, 'Agent'), h('p', {}, 'Brain runs the agent’s own command-line tool. No API keys needed.')),
     cards,
     status.engines[eng] ? null : h('div', { class: 'hint' }, h('div', { class: 'rd' }, `To install ${NAMES[eng]}, run this in a terminal, then sign in once:`), code(INSTALL[eng])),
     group('Behavior',
-      row('Model', 'Which model the agent runs.', select(MODELS[eng], S.models[eng] ?? '', (v) => change({ models: { ...S.models, [eng]: v } }, { rerender: false }))),
-      row('Effort', 'How hard the model thinks. Higher is slower but smarter.', select(EFFORTS[eng], S.efforts[eng] ?? '', (v) => change({ efforts: { ...S.efforts, [eng]: v } }, { rerender: false }))),
+      row('Model', modelDesc, h('div', { class: 'inline' },
+        select(modelOptions(eng), S.models[eng] ?? '', (v) => pickModel(eng, v)),
+        canRefresh ? h('button', { class: 'ib sm', title: 'Refresh CLI models', onclick: () => ensureModels(eng, true) }, icon('refresh')) : null)),
+      (() => {
+        const ef = effortInfo(eng);
+        const sel = select(ef.options, ef.disabled ? '' : (S.efforts[eng] ?? ''), (v) => change({ efforts: { ...S.efforts, [eng]: v } }, { rerender: false }));
+        if (ef.disabled) sel.disabled = true;
+        return row('Reasoning effort', ef.desc, sel);
+      })(),
       row('Permissions', 'Full access never stops to ask. Brain snapshots git repos before edits and instructs agents to use Trash instead of permanent delete.',
         seg([['read', 'Read only'], ['low', 'Edit files'], ['medium', 'Build & run'], ['high', 'Full access']], S.autonomy, (v) => change({ autonomy: v }))),
       row('Share active app & git context', 'Passes your active app, window title, repo and branch so saying “check this branch” just works.',
@@ -256,8 +363,10 @@ function voicePage() {
               })))
         : null),
     group('Dictation',
+      row('Agent key', 'Hold: speak while holding the shortcut, release to send. Toggle: press once to start, again to stop.',
+        seg([['hold', 'Hold'], ['toggle', 'Toggle']], S.summon_mode === 'toggle' ? 'toggle' : 'hold', (v) => change({ summon_mode: v }))),
       row('Dictation key', 'Hold: talk while you hold the key. Toggle: press once to start, again to stop.',
-        seg([['hold', 'Hold'], ['toggle', 'Toggle']], S.dictate_mode, (v) => change({ dictate_mode: v }))),
+        seg([['hold', 'Hold'], ['toggle', 'Toggle']], S.dictate_mode === 'toggle' ? 'toggle' : 'hold', (v) => change({ dictate_mode: v }))),
       row('Clean up speech', 'Removes filler words like “um” and “you know”, and fixes punctuation.', toggle(S.smart_clean, (v) => change({ smart_clean: v }))),
       row('Lower other sound while talking', 'Turns music and videos down while Brain listens.', toggle(S.duck, (v) => change({ duck: v }))),
       row('Sounds', 'Short tones when listening starts, stops and a reply arrives.', toggle(S.sounds, (v) => change({ sounds: v })))),
@@ -400,7 +509,7 @@ function shortcutsPage() {
   return [
     h('header', {}, h('h1', {}, 'Shortcuts'), h('p', {}, 'Click a shortcut, then press the new keys. Esc keeps the old one.')),
     group('Global keys',
-      row('Talk to your agent', 'Opens Brain and starts listening. Interrupts spoken replies. Enter sends, Esc cancels.', keyRecorder(S.summon_key, (v) => change({ summon_key: v }))),
+      row('Talk to your agent', S.summon_mode === 'toggle' ? 'Press once to start listening, again to send. Esc cancels.' : 'Hold to talk to your agent, release to send. Esc cancels.', keyRecorder(S.summon_key, (v) => change({ summon_key: v }))),
       row('Type with your voice', 'Dictates straight into the app you are using.', keyRecorder(S.dictate_key, (v) => change({ dictate_key: v }))),
       row('Paste last dictation', 'Pastes your most recent dictation again if the target field missed it.', keyRecorder(S.paste_last_key, (v) => change({ paste_last_key: v })))),
     status.hyprland ? h('p', { class: 'rd after' }, 'Brain adds these to Hyprland for you. No config editing needed.') : null,
